@@ -403,6 +403,8 @@ class TestJitTtl(unittest.TestCase):
             "http://localhost:1234/v1",
             "http://127.0.0.1:1234/v1",
             "http://host.docker.internal:1234/v1",
+            "http://[::1]:1234/v1",
+            "HTTP://LOCALHOST:1234/v1",
         ):
             with self.subTest(base=base):
                 llm = self._llm({"RAG_LLM_API_BASE": base, "RAG_LLM_TTL": "300"})
@@ -421,7 +423,8 @@ class TestJitTtl(unittest.TestCase):
         self.assertNotIn("extra_body", llm.additional_kwargs)
 
     def test_invalid_values_are_ignored(self):
-        for raw in ("", "  ", "abc", "0", "-5", "1.5"):
+        # "³" passes str.isdigit() but int() rejects it: it must not crash the client.
+        for raw in ("", "  ", "abc", "0", "-5", "1.5", "³", "٣٠٠"):
             with self.subTest(raw=raw):
                 self.assertIsNone(client.jit_ttl("http://localhost:1234/v1", raw))
 
@@ -454,3 +457,49 @@ class TestJitTtl(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             client.chat_vision(vc, "m", "describe", b"\x89PNG", "image/png")
         self.assertNotIn("extra_body", vc._raw.chat.completions.last_kwargs)
+
+    def test_hosted_vision_requests_never_get_the_field(self):
+        class _Hosted(_VisionClient):
+            base_url = "https://api.deepinfra.com/v1/openai"
+
+        vc = _Hosted("ok")
+        with mock.patch.dict(os.environ, {"RAG_LLM_TTL": "300"}, clear=True):
+            client.chat_vision(vc, "m", "describe", b"\x89PNG", "image/png")
+        self.assertNotIn("extra_body", vc._raw.chat.completions.last_kwargs)
+
+    def test_ttl_reaches_the_request_body_on_the_wire(self):
+        # Asserting additional_kwargs alone would stay green if a llama-index or
+        # openai upgrade stopped forwarding extra_body. Capture the real request.
+        import json
+
+        import httpx
+
+        sent = []
+
+        def fake_send(self_, request, **_kw):
+            sent.append(json.loads(request.content))
+            body = {
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            return httpx.Response(200, json=body, request=request)
+
+        env = {"RAG_LLM_API_BASE": "http://localhost:1234/v1", "RAG_LLM_TTL": "300"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(httpx.Client, "send", fake_send),
+        ):
+            out = client.chat(client.make_client(), "m", "hi")
+        self.assertEqual(out, "ok")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["ttl"], 300)
+        self.assertNotIn("extra_body", sent[0])

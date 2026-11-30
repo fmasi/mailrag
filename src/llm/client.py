@@ -194,10 +194,12 @@ def _host(base_url: str) -> str:
 def jit_ttl(base_url: str, raw: str | None = None) -> int | None:
     """Idle seconds after which LM Studio should unload a model, or ``None``.
 
-    LM Studio loads a model just-in-time on the first request that names it, and
-    by default keeps it loaded. A ``ttl`` field in the request body tells it to
-    unload that just-in-time model once it has been idle that long. A model
-    someone loaded by hand is not affected. The value comes from
+    LM Studio loads a model just-in-time (JIT) on the first request that names
+    it. How long it then stays is LM Studio's own idle-TTL setting, which can be
+    off, and then the model stays loaded. A ``ttl`` field in the request body
+    sets the idle time for the JIT model that request loads. A model someone
+    loaded by hand is not affected, and LM Studio's docs do not promise that a
+    ``ttl`` reaches a model that was already JIT-loaded without one. The value comes from
     ``$RAG_LLM_TTL`` (whole seconds, > 0). The scheduled sync unit sets it, so a
     tick that uses the 28 GB judge model for two minutes does not keep it
     resident for the four hours until the next one.
@@ -209,7 +211,7 @@ def jit_ttl(base_url: str, raw: str | None = None) -> int | None:
     """
     value = (os.environ.get("RAG_LLM_TTL") if raw is None else raw) or ""
     value = value.strip()
-    if not value.isdigit() or int(value) <= 0:
+    if not (value.isascii() and value.isdigit()) or int(value) <= 0:
         return None
     return int(value) if _host(base_url) in _LOCAL_HOSTS else None
 
