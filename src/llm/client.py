@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+from urllib.parse import urlsplit
 
 # The historical placeholder used against auth-less local servers (LM Studio,
 # Ollama). It is a valid bearer *only* for servers that ignore auth. When a real
@@ -148,7 +149,7 @@ class _LLMClient:
                     # the scheduled run simply retries on the next tick.
                     timeout=_request_timeout(),
                     max_retries=_max_retries(),
-                    **_tier_kwargs(self.base_url),
+                    **_request_kwargs(self.base_url),
                 )
                 self._cache[key] = inst
             return inst
@@ -179,10 +180,53 @@ def service_tier(base_url: str = "") -> str:
     return tier if "deepinfra" in host else ""
 
 
-def _tier_kwargs(base_url: str) -> dict:
-    """``additional_kwargs`` carrying the service tier, when one applies."""
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
+
+
+def _host(base_url: str) -> str:
+    """The bare host of ``base_url``, lower-cased, without port or brackets."""
+    try:
+        return (urlsplit(base_url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def jit_ttl(base_url: str, raw: str | None = None) -> int | None:
+    """Idle seconds after which LM Studio should unload a model, or ``None``.
+
+    LM Studio loads a model just-in-time (JIT) on the first request that names
+    it. How long it then stays is LM Studio's own idle-TTL setting, which can be
+    off, and then the model stays loaded. A ``ttl`` field in the request body
+    sets the idle time for the JIT model that request loads. A model someone
+    loaded by hand is not affected, and LM Studio's docs do not promise that a
+    ``ttl`` reaches a model that was already JIT-loaded without one. The value comes from
+    ``$RAG_LLM_TTL`` (whole seconds, > 0). The scheduled sync unit sets it, so a
+    tick that uses the 28 GB judge model for two minutes does not keep it
+    resident for the four hours until the next one.
+
+    Honoured **only** for local endpoints (the LM Studio this machine runs). The
+    host check is the guard, as for :func:`service_tier`: a hosted API may
+    reject an unknown body field, and a variable set for local runs must not
+    break a cloud one.
+    """
+    value = (os.environ.get("RAG_LLM_TTL") if raw is None else raw) or ""
+    value = value.strip()
+    if not (value.isascii() and value.isdigit()) or int(value) <= 0:
+        return None
+    return int(value) if _host(base_url) in _LOCAL_HOSTS else None
+
+
+def _request_kwargs(base_url: str) -> dict:
+    """``additional_kwargs`` for every request: service tier and JIT TTL, when they apply."""
+    extra: dict = {}
     tier = service_tier(base_url)
-    return {"additional_kwargs": {"service_tier": tier}} if tier else {}
+    if tier:
+        extra["service_tier"] = tier
+    ttl = jit_ttl(base_url)
+    if ttl is not None:
+        # Not an OpenAI SDK parameter, so it rides in the raw request body.
+        extra["extra_body"] = {"ttl": ttl}
+    return {"additional_kwargs": extra} if extra else {}
 
 
 def make_client() -> _LLMClient:
@@ -315,6 +359,7 @@ def chat_vision(
     import base64  # noqa: PLC0415
 
     b64 = base64.b64encode(image_bytes).decode("ascii")
+    ttl = jit_ttl(getattr(client, "base_url", ""))
     resp = client.raw_openai().chat.completions.create(
         model=model,
         messages=[
@@ -327,5 +372,6 @@ def chat_vision(
             }
         ],
         temperature=temperature,
+        **({"extra_body": {"ttl": ttl}} if ttl is not None else {}),
     )
     return resp.choices[0].message.content.strip()

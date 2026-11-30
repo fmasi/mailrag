@@ -62,6 +62,13 @@ class TestSchedulerEnvironmentCarriesTheStoreOverride(unittest.TestCase):
         with mock.patch.dict(os.environ, {"RAG_ATTACH_STORE": "/data/attachments"}):
             self.assertEqual(scheduler_environment()["RAG_ATTACH_STORE"], "/data/attachments")
 
+    def test_the_unit_unloads_the_model_it_loads(self):
+        # A tick uses the LLM for a minute or two every 4 h. Without a TTL the
+        # model LM Studio loaded for it stays resident (28 GB) until the next.
+        from src.sync.schedule import scheduler_environment
+
+        self.assertEqual(scheduler_environment()["RAG_LLM_TTL"], "300")
+
     def test_nothing_is_invented_when_it_is_unset(self):
         from src.sync.schedule import scheduler_environment
 

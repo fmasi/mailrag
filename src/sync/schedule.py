@@ -100,6 +100,12 @@ def scheduler_environment(overrides: Optional[dict] = None) -> dict:
     env = {
         "RAG_LLM_API_BASE": "http://localhost:1234/v1",
         "QDRANT_URL": "http://localhost:6333",
+        # A tick uses the LLM for a minute or two every few hours. LM Studio
+        # loads the model on the tick's first request and, untold, keeps it
+        # resident until the next one: 28 GB of a 48 GB machine, for nothing.
+        # With a TTL it unloads the model after 5 idle minutes (src/llm/client.py
+        # `jit_ttl`). A model loaded by hand is left alone.
+        "RAG_LLM_TTL": "300",
         # PATH matters as much as the endpoints: attachment OCR shells out to
         # `tesseract` and `poppler`, which live in a Homebrew prefix that a
         # scheduled job does NOT have on its path. Without this, every scanned

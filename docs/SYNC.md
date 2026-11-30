@@ -367,7 +367,11 @@ The generated unit also pins `RAG_LLM_API_BASE` and `QDRANT_URL` to `localhost`
 in its own environment block. This is not redundant with `.env`: that file is
 written for the **devcontainer**, where `host.docker.internal` resolves — on the
 host it does not, so a unit relying on it would fail every tick forever while
-reporting the LLM and vector store as unavailable. If your endpoints live
+reporting the LLM and vector store as unavailable. It also sets `RAG_LLM_TTL=300`:
+LM Studio loads the judge model on a tick's first request, and unless its own
+idle-TTL setting is on, the model stays resident until the next tick, hours
+later. With it, LM Studio unloads a model that request loaded after five idle
+minutes. If your endpoints live
 elsewhere, edit that block in the generated unit. The CLI has no flag for it. Only
 the Python helpers in `src/sync/schedule.py` take an `environment=` override. The backstop is
 `sync --status`.
