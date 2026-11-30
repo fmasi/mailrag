@@ -38,6 +38,7 @@ the whole system at one server:
 | `RAG_LLM_API_BASE` | The OpenAI-compatible base URL. Default `http://localhost:1234/v1` (LM Studio). Any server that speaks `/v1/chat/completions` works. |
 | `RAG_LLM_API_KEY` | API key / token for the endpoint. Many local servers don't need one; a placeholder is sent so the client doesn't complain. Accepts a `keychain:` / `env:` / `file:` reference, so the token need not sit in `.env`. |
 | `RAG_LLM_MODEL` | The model id as the endpoint names it. Required: there is no default. |
+| `RAG_LLM_TTL` | Optional, whole seconds. Asks LM Studio to unload a model it loaded on demand once it has sat idle that long. A model you loaded by hand is unaffected. Sent only to local endpoints (`localhost`, `127.0.0.1`, `::1`, `host.docker.internal`), since a hosted API may reject the field. The scheduled sync unit sets `300`. |
 
 Every call runs at temperature `0.0`. There is no provider switch: the base URL
 alone decides which server answers.

@@ -380,3 +380,77 @@ class TestAuthHeuristicIsNarrow(unittest.TestCase):
     def test_a_real_status_code_still_matches_at_a_word_boundary(self):
         self.assertTrue(self._looks_auth("Error code: 401 - unauthorized"))
         self.assertTrue(self._looks_auth("unexpected status 403: forbidden"))
+
+
+class TestJitTtl(unittest.TestCase):
+    """``RAG_LLM_TTL`` asks LM Studio to unload a model it loaded on demand
+    (just-in-time) once the model has sat idle that many seconds. Without it a
+    scheduled sync tick leaves a 28 GB model resident until something else
+    unloads it. Only local endpoints get the field: a hosted API may reject an
+    unknown request parameter, and a variable set for local runs must not break
+    a cloud one."""
+
+    def _llm(self, env):
+        with mock.patch.dict(os.environ, env, clear=True):
+            return client.make_client().llm("m", 0.0)
+
+    def test_unset_sends_no_ttl(self):
+        llm = self._llm({"RAG_LLM_API_BASE": "http://localhost:1234/v1"})
+        self.assertNotIn("extra_body", llm.additional_kwargs)
+
+    def test_local_endpoint_carries_the_ttl(self):
+        for base in (
+            "http://localhost:1234/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://host.docker.internal:1234/v1",
+        ):
+            with self.subTest(base=base):
+                llm = self._llm({"RAG_LLM_API_BASE": base, "RAG_LLM_TTL": "300"})
+                self.assertEqual(llm.additional_kwargs["extra_body"], {"ttl": 300})
+
+    def test_hosted_endpoint_never_gets_the_field(self):
+        llm = self._llm(
+            {"RAG_LLM_API_BASE": "https://api.deepinfra.com/v1/openai", "RAG_LLM_TTL": "300"}
+        )
+        self.assertNotIn("extra_body", llm.additional_kwargs)
+
+    def test_a_lookalike_host_is_not_local(self):
+        llm = self._llm(
+            {"RAG_LLM_API_BASE": "https://localhost.example.com/v1", "RAG_LLM_TTL": "300"}
+        )
+        self.assertNotIn("extra_body", llm.additional_kwargs)
+
+    def test_invalid_values_are_ignored(self):
+        for raw in ("", "  ", "abc", "0", "-5", "1.5"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(client.jit_ttl("http://localhost:1234/v1", raw))
+
+    def test_ttl_and_service_tier_coexist(self):
+        # The tier only applies to DeepInfra and the TTL only to local hosts, so
+        # one endpoint never gets both; each still survives the other's merge.
+        with mock.patch.dict(
+            os.environ, {"RAG_LLM_SERVICE_TIER": "flex", "RAG_LLM_TTL": "300"}, clear=True
+        ):
+            self.assertEqual(
+                client._request_kwargs("https://api.deepinfra.com/v1/openai"),
+                {"additional_kwargs": {"service_tier": "flex"}},
+            )
+            self.assertEqual(
+                client._request_kwargs("http://localhost:1234/v1"),
+                {"additional_kwargs": {"extra_body": {"ttl": 300}}},
+            )
+
+    def test_vision_requests_carry_the_ttl_too(self):
+        class _Local(_VisionClient):
+            base_url = "http://localhost:1234/v1"
+
+        vc = _Local("ok")
+        with mock.patch.dict(os.environ, {"RAG_LLM_TTL": "300"}, clear=True):
+            client.chat_vision(vc, "m", "describe", b"\x89PNG", "image/png")
+        self.assertEqual(vc._raw.chat.completions.last_kwargs["extra_body"], {"ttl": 300})
+
+    def test_vision_without_ttl_sends_no_extra_body(self):
+        vc = _VisionClient("ok")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            client.chat_vision(vc, "m", "describe", b"\x89PNG", "image/png")
+        self.assertNotIn("extra_body", vc._raw.chat.completions.last_kwargs)
