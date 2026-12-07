@@ -39,6 +39,7 @@ the whole system at one server:
 | `RAG_LLM_API_KEY` | API key / token for the endpoint. Many local servers don't need one; a placeholder is sent so the client doesn't complain. Accepts a `keychain:` / `env:` / `file:` reference, so the token need not sit in `.env`. |
 | `RAG_LLM_MODEL` | The model id as the endpoint names it. Required: there is no default. |
 | `RAG_LLM_TTL` | Optional, whole seconds. Asks LM Studio to unload a model it loaded on demand once it has sat idle that long. A model you loaded by hand is unaffected. Sent only to local endpoints (`localhost`, `127.0.0.1`, `::1`, `host.docker.internal`), since a hosted API may reject the field. The scheduled sync unit sets `300`. |
+| `RAG_LLM_CLAIM_FILE` | Optional path to a claim file shared by every project that uses one LM Studio (one large model at a time). Before judging, sync reads it and LM Studio's loaded models. If another project holds a live claim on a different model, or a different large model is loaded, the judge stage waits for the next tick. Otherwise sync writes `mailrag <model> <until>` (15 minutes, atomic). Local endpoints only. See `src/llm/lmstudio_share.py`. |
 
 Every call runs at temperature `0.0`. There is no provider switch: the base URL
 alone decides which server answers.

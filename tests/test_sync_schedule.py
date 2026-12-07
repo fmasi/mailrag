@@ -69,6 +69,15 @@ class TestSchedulerEnvironmentCarriesTheStoreOverride(unittest.TestCase):
 
         self.assertEqual(scheduler_environment()["RAG_LLM_TTL"], "300")
 
+    def test_the_claim_file_reaches_the_unit_when_set(self):
+        from src.sync.schedule import scheduler_environment
+
+        with mock.patch.dict(os.environ, {"RAG_LLM_CLAIM_FILE": "/x/.lmstudio/claim"}):
+            self.assertEqual(scheduler_environment()["RAG_LLM_CLAIM_FILE"], "/x/.lmstudio/claim")
+        with mock.patch.dict(os.environ, clear=False) as env:
+            env.pop("RAG_LLM_CLAIM_FILE", None)
+            self.assertNotIn("RAG_LLM_CLAIM_FILE", scheduler_environment())
+
     def test_nothing_is_invented_when_it_is_unset(self):
         from src.sync.schedule import scheduler_environment
 

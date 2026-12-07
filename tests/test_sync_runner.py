@@ -292,6 +292,54 @@ class TestJudgeStage(_RunnerTest):
         )
         self.assertEqual(report.judged, 0)
 
+    def test_a_busy_shared_lm_studio_defers_the_stage_without_calling_it(self):
+        """Another project holds LM Studio for a different large model: the judge
+        must not send the request that would load ours next to it."""
+        self._deliver("m1", "<1@x>", mtime=1000)
+        self._sync()
+        report = judge_pending(
+            self.account,
+            self.state,
+            profile=self._profile(),
+            model="m",
+            run_pass_fn=lambda **kw: self.fail("must not reach the LLM"),
+            gate_fn=lambda model: "another large model is loaded in LM Studio (other)",
+        )
+        self.assertIn("judge", report.skipped_stages)
+        self.assertTrue(any("judge deferred" in m for m in report.messages))
+        self.assertEqual(report.errors, 0, "a deferral is not a failure of the message")
+        self.assertEqual(self.state.counts("acct")["pending_judge"], 1)
+
+    def test_an_idle_tick_never_consults_the_gate(self):
+        judge_pending(
+            self.account,
+            self.state,
+            profile=self._profile(),
+            model="m",
+            run_pass_fn=lambda **kw: self.fail("nothing pending"),
+            gate_fn=lambda model: self.fail("nothing to judge, so no reason to ask"),
+        )
+
+    def test_a_clear_gate_lets_the_judge_run(self):
+        self._deliver("m1", "<1@x>", mtime=1000)
+        self._sync()
+        asked = []
+
+        def fake_run_pass(*, profile, paths, model, workers, on_outcome=None):
+            for p in paths:
+                on_outcome(p, "done")
+
+        report = judge_pending(
+            self.account,
+            self.state,
+            profile=self._profile(),
+            model="m",
+            run_pass_fn=fake_run_pass,
+            gate_fn=lambda model: asked.append(model),
+        )
+        self.assertEqual(asked, ["m"])
+        self.assertEqual(report.judged, 1)
+
     def test_only_the_paths_that_succeeded_are_marked_judged(self):
         """The defect this replaces: outcomes were inferred by slicing a
         positional prefix off the pending list, so a FAILED message was marked

@@ -210,6 +210,7 @@ def judge_pending(
     report: Optional[SyncReport] = None,
     run_pass_fn: Optional[Callable] = None,
     probe_fn: Optional[Callable] = None,
+    gate_fn: Optional[Callable[[str], Optional[str]]] = None,
 ) -> SyncReport:
     """Run the Pass-2 summarize/judge sweep over spooled-but-unjudged mail.
 
@@ -240,6 +241,19 @@ def judge_pending(
         for path in missing:
             del by_path[path]
     if not by_path:
+        return report
+
+    # LM Studio is shared with other projects, one large model at a time. The
+    # first request below would load ours on demand, so ask first. A deferral
+    # costs nothing: the mail stays spooled and the next tick judges it. It is
+    # checked only when there is work, so an idle tick never touches the server.
+    from src.llm.lmstudio_share import gate as default_gate  # noqa: PLC0415
+
+    reason = (gate_fn or default_gate)(model)
+    if reason:
+        log.info("judge deferred: %s", reason)
+        report.skipped_stages.append("judge")
+        report.messages.append(f"judge deferred: {reason} ({len(by_path)} message(s))")
         return report
 
     # Collected per path, because the aggregate counts cannot say WHICH files

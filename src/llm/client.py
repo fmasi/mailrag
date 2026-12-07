@@ -213,7 +213,13 @@ def jit_ttl(base_url: str, raw: str | None = None) -> int | None:
     value = value.strip()
     if not (value.isascii() and value.isdigit()) or int(value) <= 0:
         return None
-    return int(value) if _host(base_url) in _LOCAL_HOSTS else None
+    return int(value) if is_local_endpoint(base_url) else None
+
+
+def is_local_endpoint(base_url: str) -> bool:
+    """True when ``base_url`` points at a server on this machine (or the host of
+    this devcontainer): the LM Studio that local-only features may talk to."""
+    return _host(base_url) in _LOCAL_HOSTS
 
 
 def _request_kwargs(base_url: str) -> dict:
