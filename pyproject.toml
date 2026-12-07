@@ -224,8 +224,11 @@ fsspec = ">=2026.6.0"
 certifi = "^2026.10.19"
 #   filelock — via datasets / huggingface-hub / torch. CVE-2026-112907, -112913 and
 #              -112940, fixed in 4.2.1 (a major bump; the three dependents ask for
-#              `*` or `>=3.10.0`, so no cap blocks it).
-filelock = "^4.2.1"
+#              `*` or `>=3.10.0`, so no cap blocks it). 4.3.0 clears the December 2026
+#              batch, about 30 advisories in its soft, strict and read-write locks
+#              (e.g. CVE-2026-144395 / GHSA-22wc-j8c9-7gxg, CVE-2026-144405 /
+#              GHSA-386w-3w6q-9c53; the rest per `pip-audit`), all fixed in 4.3.0.
+filelock = "^4.3.0"
 #   opentelemetry-api — via mcp. CVE-2026-114603, fixed in 1.45.1; CVE-2026-126360
 #                       (GHSA-mf5v-w3w3-f6cg), quadratic traceparent parsing, fixed in 1.45.2.
 opentelemetry-api = "^1.45.2"
