@@ -371,7 +371,12 @@ reporting the LLM and vector store as unavailable. It also sets `RAG_LLM_TTL=300
 LM Studio loads the judge model on a tick's first request, and unless its own
 idle-TTL setting is on, the model stays resident until the next tick, hours
 later. With it, LM Studio unloads a model that request loaded after five idle
-minutes. If your endpoints live
+minutes. When the installing shell sets `RAG_LLM_CLAIM_FILE`, the unit carries
+it too: before judging, a tick checks that claim file and LM Studio's loaded
+models, and if another project is using a different large model it fetches mail
+but leaves judging to the next tick (the run reads `partial`, `judge deferred`).
+Otherwise it claims LM Studio for 15 minutes, re-stamps the claim every 10 minutes
+during a long sweep, and deletes it when the sweep ends. If your endpoints live
 elsewhere, edit that block in the generated unit. The CLI has no flag for it. Only
 the Python helpers in `src/sync/schedule.py` take an `environment=` override. The backstop is
 `sync --status`.

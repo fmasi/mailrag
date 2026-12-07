@@ -122,6 +122,11 @@ def scheduler_environment(overrides: Optional[dict] = None) -> dict:
     # directory while the server and the CLI read the override.
     if os.environ.get("RAG_ATTACH_STORE"):
         env["RAG_ATTACH_STORE"] = os.environ["RAG_ATTACH_STORE"]
+    # The shared LM Studio claim file (src/llm/lmstudio_share.py), when the
+    # installing shell uses one. Without it the tick would load its model next
+    # to another project's.
+    if os.environ.get("RAG_LLM_CLAIM_FILE"):
+        env["RAG_LLM_CLAIM_FILE"] = os.environ["RAG_LLM_CLAIM_FILE"]
     env.update(overrides or {})
     return env
 
