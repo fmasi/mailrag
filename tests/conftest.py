@@ -31,6 +31,13 @@ def _isolate_local_state(tmp_path_factory, monkeypatch):
         "MAILRAG_EML_ROOT", str(tmp_path_factory.mktemp("eml_root_isolated") / "absent_rag_eml")
     )
 
+    # The shared-LM-Studio gate (src/llm/lmstudio_share.py) is opt-in through
+    # this variable. A developer who exported it to install the sync unit would
+    # otherwise have every judge test query the real LM Studio and write a claim
+    # that makes the machine's other projects wait. Tests opt in explicitly.
+    monkeypatch.delenv("RAG_LLM_CLAIM_FILE", raising=False)
+    monkeypatch.delenv("RAG_LLM_TTL", raising=False)
+
     from src.mcp_server import scoping
 
     scoping.clear_cache()

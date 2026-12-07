@@ -140,6 +140,37 @@ class TestCheckAndClaim(_Tmp):
 
     def test_an_http_error_counts_as_unreachable(self):
         self.assertIsNone(self.check(get=lambda url, **_kw: _Resp([], status=401)))
+        self.assertFalse(self.claim.exists(), "unreachable: go ahead, but claim nothing")
+
+    def test_an_unexpected_body_never_raises(self):
+        # Rows that aren't objects: treated as "could not ask", nothing claimed.
+        self.assertIsNone(self.check(get=lambda url, **_kw: _Resp(["not-a-dict"])))
+        self.assertFalse(self.claim.exists())
+        # "data": null reads as nothing loaded, so the server is free to claim.
+        self.assertIsNone(self.check(get=lambda url, **_kw: _Resp(None)))
+        self.assertTrue(self.claim.exists())
+
+    def test_our_own_claim_on_another_model_blocks_too(self):
+        # An interactive mailrag session may claim a different model.
+        self.write("mailrag qwen 2026-12-07T12:30Z")
+        self.assertIn("another model", self.check())
+        self.assertTrue(self.claim.read_text().startswith("mailrag qwen "))
+
+    def test_a_claim_written_while_listing_models_is_respected(self):
+        def get(url, **_kw):
+            self.write("parley qwen 2026-12-07T12:30Z")
+            return _Resp([])
+
+        self.assertIn("parley", self.check(get=get))
+        self.assertTrue(self.claim.read_text().startswith("parley qwen "))
+
+    def test_a_same_model_claim_written_while_listing_is_kept(self):
+        def get(url, **_kw):
+            self.write("if-ai-ops gemma 2026-12-07T12:30Z")
+            return _Resp([])
+
+        self.assertIsNone(self.check(get=get))
+        self.assertTrue(self.claim.read_text().startswith("if-ai-ops gemma "))
 
     def test_the_model_list_comes_from_the_rest_api_root(self):
         get = _models()
@@ -149,6 +180,28 @@ class TestCheckAndClaim(_Tmp):
     def test_an_unwritable_claim_file_does_not_block_the_judge(self):
         with mock.patch.object(S, "write_claim", side_effect=PermissionError("ro")):
             self.assertIsNone(self.check())
+
+
+class TestReleaseClaim(_Tmp):
+    def test_our_claim_is_deleted(self):
+        self.write("mailrag gemma 2026-12-07T12:10Z")
+        S.release_claim(self.claim, "gemma", now=NOW)
+        self.assertFalse(self.claim.exists())
+
+    def test_anything_else_is_left(self):
+        for text in (
+            "parley gemma 2026-12-07T12:10Z",
+            "mailrag qwen 2026-12-07T12:10Z",
+            "parley qwen 2026-12-07T12:10Z",
+        ):
+            with self.subTest(text=text):
+                self.write(text)
+                S.release_claim(self.claim, "gemma", now=NOW)
+                self.assertEqual(self.claim.read_text(), text)
+
+    def test_no_claim_file_is_fine(self):
+        S.release_claim(self.claim, "gemma", now=NOW)
+        self.assertFalse(self.claim.exists())
 
 
 class TestWriteClaimIsAtomic(_Tmp):
@@ -192,6 +245,56 @@ class TestGateIsOptIn(_Tmp):
         ):
             self.assertEqual(S.gate("gemma"), "busy")
         self.assertEqual(chk.call_args.kwargs["claim_path"], self.claim)
+
+
+class TestHooksNeverRaise(_Tmp):
+    """Coordination must never be why a sync run fails."""
+
+    def _env(self):
+        return mock.patch.dict(
+            os.environ,
+            {"RAG_LLM_CLAIM_FILE": str(self.claim), "RAG_LLM_API_BASE": LOCAL},
+            clear=True,
+        )
+
+    def test_an_unresolvable_api_key_goes_ahead(self):
+        with (
+            self._env(),
+            mock.patch(
+                "src.llm.client._resolve_api_key", side_effect=RuntimeError("keychain locked")
+            ),
+        ):
+            self.assertIsNone(S.gate("gemma"))
+
+    def test_refresh_and_release_swallow_errors(self):
+        with (
+            self._env(),
+            mock.patch.object(S, "_stamp", side_effect=OSError("ro")),
+            mock.patch.object(S, "release_claim", side_effect=OSError("ro")),
+        ):
+            S.refresh("gemma")
+            S.release("gemma")
+
+    def test_refresh_stamps_ours_and_release_removes_it(self):
+        with self._env():
+            S.refresh("gemma")
+            self.assertTrue(self.claim.read_text().startswith("mailrag gemma "))
+            S.release("gemma")
+        self.assertFalse(self.claim.exists())
+
+    def test_refresh_never_takes_a_foreign_live_claim(self):
+        until = (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%MZ")
+        self.write(f"parley gemma {until}")
+        with self._env():
+            S.refresh("gemma")
+            S.release("gemma")
+        self.assertTrue(self.claim.read_text().startswith("parley gemma "))
+
+    def test_without_opt_in_the_hooks_touch_nothing(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            S.refresh("gemma")
+            S.release("gemma")
+        self.assertFalse(self.claim.exists())
 
 
 if __name__ == "__main__":

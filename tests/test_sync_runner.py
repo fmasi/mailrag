@@ -241,6 +241,23 @@ class TestGenerationReset(_RunnerTest):
         self.assertEqual(self.state.counts("acct")["total"], 1)
 
 
+class _FakeShare:
+    """Stands in for src.llm.lmstudio_share: records the calls, defers on demand."""
+
+    def __init__(self, reason=None):
+        self.reason, self.calls = reason, []
+
+    def gate(self, model):
+        self.calls.append(("gate", model))
+        return self.reason
+
+    def refresh(self, model):
+        self.calls.append(("refresh", model))
+
+    def release(self, model):
+        self.calls.append(("release", model))
+
+
 class TestJudgeStage(_RunnerTest):
     def _profile(self):
         return mock.Mock(pass2_cache=os.path.join(self.d, "p2.db"), rubric="personal")
@@ -303,7 +320,7 @@ class TestJudgeStage(_RunnerTest):
             profile=self._profile(),
             model="m",
             run_pass_fn=lambda **kw: self.fail("must not reach the LLM"),
-            gate_fn=lambda model: "another large model is loaded in LM Studio (other)",
+            share=_FakeShare("another large model is loaded in LM Studio (other)"),
         )
         self.assertIn("judge", report.skipped_stages)
         self.assertTrue(any("judge deferred" in m for m in report.messages))
@@ -311,19 +328,21 @@ class TestJudgeStage(_RunnerTest):
         self.assertEqual(self.state.counts("acct")["pending_judge"], 1)
 
     def test_an_idle_tick_never_consults_the_gate(self):
+        share = _FakeShare()
         judge_pending(
             self.account,
             self.state,
             profile=self._profile(),
             model="m",
             run_pass_fn=lambda **kw: self.fail("nothing pending"),
-            gate_fn=lambda model: self.fail("nothing to judge, so no reason to ask"),
+            share=share,
         )
+        self.assertEqual(share.calls, [], "nothing to judge, so no reason to ask")
 
     def test_a_clear_gate_lets_the_judge_run(self):
         self._deliver("m1", "<1@x>", mtime=1000)
         self._sync()
-        asked = []
+        share = _FakeShare()
 
         def fake_run_pass(*, profile, paths, model, workers, on_outcome=None):
             for p in paths:
@@ -335,10 +354,52 @@ class TestJudgeStage(_RunnerTest):
             profile=self._profile(),
             model="m",
             run_pass_fn=fake_run_pass,
-            gate_fn=lambda model: asked.append(model),
+            share=share,
         )
-        self.assertEqual(asked, ["m"])
+        self.assertEqual(share.calls, [("gate", "m"), ("release", "m")])
         self.assertEqual(report.judged, 1)
+
+    def test_the_claim_is_released_even_when_the_sweep_dies(self):
+        self._deliver("m1", "<1@x>", mtime=1000)
+        self._sync()
+        share = _FakeShare()
+
+        def broken(**_kw):
+            raise ConnectionError("connection refused")
+
+        judge_pending(
+            self.account,
+            self.state,
+            profile=self._profile(),
+            model="m",
+            run_pass_fn=broken,
+            share=share,
+        )
+        self.assertEqual(share.calls[-1], ("release", "m"))
+
+    def test_a_long_sweep_refreshes_its_claim(self):
+        # Four outcomes at t=0, 700, 800, 1400 against a 600 s interval: refreshes
+        # at 700 and 1400 only. (The first clock read is the sweep's start.)
+        for i in range(4):
+            self._deliver(f"m{i}", f"<{i}@x>", mtime=1000 + i)
+        self._sync()
+        share = _FakeShare()
+        clock = iter([0.0, 0.0, 700.0, 700.0, 800.0, 1400.0, 1400.0])
+
+        def fake_run_pass(*, profile, paths, model, workers, on_outcome=None):
+            for p in paths:
+                on_outcome(p, "done")
+
+        with mock.patch("src.sync.runner.time.monotonic", side_effect=lambda: next(clock)):
+            judge_pending(
+                self.account,
+                self.state,
+                profile=self._profile(),
+                model="m",
+                run_pass_fn=fake_run_pass,
+                share=share,
+            )
+        self.assertEqual(share.calls.count(("refresh", "m")), 2)
 
     def test_only_the_paths_that_succeeded_are_marked_judged(self):
         """The defect this replaces: outcomes were inferred by slicing a

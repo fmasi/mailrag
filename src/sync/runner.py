@@ -29,6 +29,8 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 
@@ -38,6 +40,9 @@ from src.sync.spool import Spool, SpoolError
 from src.sync.state import STATUS_FAILED, STATUS_OK, STATUS_PARTIAL, SyncState
 
 log = logging.getLogger(__name__)
+
+# How often a long judge sweep re-stamps its LM Studio claim (lmstudio_share).
+_CLAIM_REFRESH_SECONDS = 600
 
 # Commit the cursor every N spooled messages. Small enough that an interruption
 # costs little re-fetching, large enough to keep SQLite writes off the hot path.
@@ -210,7 +215,7 @@ def judge_pending(
     report: Optional[SyncReport] = None,
     run_pass_fn: Optional[Callable] = None,
     probe_fn: Optional[Callable] = None,
-    gate_fn: Optional[Callable[[str], Optional[str]]] = None,
+    share: Any = None,
 ) -> SyncReport:
     """Run the Pass-2 summarize/judge sweep over spooled-but-unjudged mail.
 
@@ -218,6 +223,9 @@ def judge_pending(
     already seen, so re-running after a failure is cheap. A dead endpoint marks
     the stage skipped rather than failing the run — the mail is already safely on
     disk, and the next tick will judge it.
+
+    ``share`` coordinates the LM Studio this machine shares with other projects
+    (``gate``/``refresh``/``release``, default :mod:`src.llm.lmstudio_share`).
     """
     report = report or SyncReport(account_id=account.id)
     pending = state.pending(account.id, "judged", since=account.index_since_bound())
@@ -247,9 +255,10 @@ def judge_pending(
     # first request below would load ours on demand, so ask first. A deferral
     # costs nothing: the mail stays spooled and the next tick judges it. It is
     # checked only when there is work, so an idle tick never touches the server.
-    from src.llm.lmstudio_share import gate as default_gate  # noqa: PLC0415
+    if share is None:
+        from src.llm import lmstudio_share as share  # noqa: PLC0415
 
-    reason = (gate_fn or default_gate)(model)
+    reason = share.gate(model)
     if reason:
         log.info("judge deferred: %s", reason)
         report.skipped_stages.append("judge")
@@ -264,8 +273,16 @@ def judge_pending(
     succeeded: List[str] = []
     errored_paths: List[str] = []
     unavailable_paths: List[str] = []
+    # A backlog sweep can outlast the claim. Re-stamp it every few minutes from
+    # the worker callbacks (several threads, hence the lock).
+    last_refresh = [time.monotonic()]
+    refresh_lock = threading.Lock()
 
     def on_outcome(path: str, outcome: str) -> None:
+        with refresh_lock:
+            if time.monotonic() - last_refresh[0] >= _CLAIM_REFRESH_SECONDS:
+                last_refresh[0] = time.monotonic()
+                share.refresh(model)
         if outcome in ("done", "cached"):
             succeeded.append(path)
         elif outcome == "unavailable":
@@ -276,13 +293,18 @@ def judge_pending(
             errored_paths.append(path)
 
     try:
-        (run_pass_fn or _default_run_pass)(
-            profile=profile,
-            paths=list(by_path),
-            model=model,
-            workers=workers,
-            on_outcome=on_outcome,
-        )
+        try:
+            (run_pass_fn or _default_run_pass)(
+                profile=profile,
+                paths=list(by_path),
+                model=model,
+                workers=workers,
+                on_outcome=on_outcome,
+            )
+        finally:
+            # Give the server back as soon as the sweep ends, however it ended:
+            # the request TTL unloads the model, the claim must not outlive it.
+            share.release(model)
     except Exception as exc:  # noqa: BLE001 — an unreachable LLM is expected, not exceptional
         log.warning("judge stage unavailable (%s); %d message(s) deferred", exc, len(by_path))
         report.skipped_stages.append("judge")

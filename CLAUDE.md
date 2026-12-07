@@ -11,8 +11,9 @@ LM Studio on this Mac is shared with other projects, and 48 GB holds one large
 model. Follow `~/.lmstudio/SHARED-USE.md` before anything that loads a model,
 including a request that loads one on demand: check `lms ps` and
 `~/.lmstudio/claim`, use the shared default `gemma-4-26b-a4b-it-mlx`, and load
-with a TTL. The scheduled sync does this itself (`RAG_LLM_CLAIM_FILE`,
-`RAG_LLM_TTL`).
+with a TTL. The scheduled sync does this itself when its unit carries
+`RAG_LLM_CLAIM_FILE` and `RAG_LLM_TTL` (re-run `sync --install-agent` from a
+shell that sets both).
 
 ## Verify the audience and the intent before you write
 
