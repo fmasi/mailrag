@@ -50,6 +50,7 @@ from src.attachments.store import AttachmentStore
 from src.data.threading import normalize_message_id
 from src.llm.answer import answer_from_threads
 from src.mcp_server import usage
+from src.mcp_server.embedder_pool import get_shared_embedder
 from src.mcp_server.grep import grep_email as _grep_email
 from src.onboard import latest_manifest_collection
 from src.query.hybrid import build_hybrid_searcher
@@ -191,7 +192,9 @@ def get_searcher(
     key = (coll, url, mode)
     searcher = _SEARCHER_CACHE.get(key)
     if searcher is None:
-        searcher = factory(coll, mode=mode, qdrant_url=url)
+        # One lazily loaded bge-m3 for the whole process: a searcher per
+        # (collection, mode) used to load its own ~1.1 GB copy of the weights.
+        searcher = factory(coll, mode=mode, qdrant_url=url, embedder=get_shared_embedder())
         _SEARCHER_CACHE[key] = searcher
     return searcher
 
