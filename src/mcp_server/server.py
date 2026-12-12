@@ -673,10 +673,12 @@ def answer_question(
     context sequence or a mode mismatch could yield an empty ``sources`` while
     ``search_email`` returned hits.)
 
-    Before calling the LLM it runs a one-shot :func:`src.llm.client.healthcheck`
-    (unless ``healthcheck=False``) so a mis-configured endpoint / key fails with a
-    clear, actionable message naming ``RAG_LLM_API_KEY`` — rather than a raw 401
-    (issue #83). The healthcheck is scoped to this LLM path only; ``search_email``
+    Before calling the LLM it runs :func:`src.llm.client.healthcheck` (unless
+    ``healthcheck=False``) so a mis-configured endpoint / key fails with a clear,
+    actionable message naming ``RAG_LLM_API_KEY`` — rather than a raw 401
+    (issue #83). A pass is remembered for ``HEALTHCHECK_TTL_SECONDS`` per
+    endpoint and model and forgotten when an answer fails; a failure is never
+    remembered. Only the LLM work holds an LLM slot, not retrieval. The healthcheck is scoped to this LLM path only; ``search_email``
     / ``grep_email`` stay usable even when the LLM is down.
 
     ``collection`` selects the corpus (defaults to the resolved collection). Raises
@@ -703,7 +705,8 @@ def answer_question(
         except Exception:
             # A pass remembered for minutes would hide the clear healthcheck message
             # if the LLM has since gone down; forget it so the next call re-checks.
-            _HEALTH_OK_UNTIL.clear()
+            with _HEALTH_LOCK:
+                _HEALTH_OK_UNTIL.clear()  # every key: any pass may now be stale
             raise
     sources = [{"thread_id": c.thread_id, "subject": c.subject} for c in contexts[:k]]
     return {"answer": answer, "sources": sources}

@@ -25,6 +25,7 @@ from __future__ import annotations
 import functools
 import os
 import threading
+import time
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Optional
 
@@ -72,10 +73,11 @@ def hold(*slots: threading.BoundedSemaphore, wait: Optional[float] = None) -> It
     them cannot each hold what the other wants.
     """
     limit = wait_seconds() if wait is None else wait
+    deadline = time.monotonic() + limit  # one budget for all the slots, not one each
     taken: list = []
     try:
         for sem in slots:
-            if not sem.acquire(timeout=limit):
+            if not sem.acquire(timeout=max(0.0, deadline - time.monotonic())):
                 raise Busy(
                     "mailrag is busy: too many heavy calls are already running. Try again in a minute."
                 )

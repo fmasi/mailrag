@@ -56,6 +56,17 @@ class TestHold(unittest.TestCase):
                 pass
         self.assertTrue(first.acquire(blocking=False), "the first slot leaked")
 
+    def test_the_wait_is_one_budget_across_all_slots(self):
+        first, second = threading.BoundedSemaphore(1), threading.BoundedSemaphore(1)
+        first.acquire()
+        second.acquire()
+        started = time.monotonic()
+        with self.assertRaises(limits.Busy):
+            with limits.hold(first, second, wait=0.3):
+                pass
+        # two full timeouts would be 0.6 s; one shared budget stays near 0.3 s
+        self.assertLess(time.monotonic() - started, 0.55)
+
     def test_exactly_the_slot_count_run_at_once(self):
         slots = threading.BoundedSemaphore(2)
         entered, release = [], threading.Event()
