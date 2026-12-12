@@ -234,8 +234,8 @@ its one blind spot is base64/quoted-printable bodies, which is exactly what
 ### `answer_question(query, collection=None, k=3)`
 
 The full RAG answer path: retrieve threads, then ground a single-LLM-call answer
-over the top-`k`. Before the LLM call it runs a **one-shot healthcheck** on the
-configured endpoint + key (issue #83), so a mis-configured LLM fails at init with
+over the top-`k`. Before the LLM call it runs a **healthcheck** on the
+configured endpoint + key (issue #83, remembered for 5 minutes once it passes), so a mis-configured LLM fails at init with
 a clear, actionable message naming **`RAG_LLM_API_KEY`** — not a raw 401 on every
 query. The healthcheck is scoped to this path only: `search_email` and `grep_email`
 keep working even when the LLM is down.
@@ -433,6 +433,7 @@ Config mirrors `./mailrag ask` and is resolved from flags/environment:
 | Attachment store | `$RAG_ATTACH_STORE` → `~/.mailrag/attachments`, **plus the collection name as a subdirectory** | One store per collection, physically separate. See [Attachment store isolation](#attachment-store-isolation). |
 | Embedder idle release | `$MAILRAG_MCP_EMBEDDER_IDLE_S` (default `600`, `0` = never) | One bge-m3 per server process, shared by every collection and mode, loaded on the first search and dropped after this many idle seconds (the next search reloads it, a few seconds). `get_thread` and the other lookups never load it. Measured 2026-12-12: 170 MB before the first search, ~2.1 GB with the model loaded, ~0.8 GB after release. |
 | Embedder in a worker process | `$MAILRAG_MCP_EMBED_WORKER` (`1` = on, default off) | Runs bge-m3 in a child process (`src/mcp_shared/embed_worker.py`) that exits when the embedder goes idle, so idle release should return all of its memory, including the torch and Metal state that dropping the model inside the server cannot (expected, not yet measured; the single-process residual was 780 MB against 170 MB before the first search, claim A13). The server process then never imports torch. A cold search also pays the worker's start-up. A worker that dies or hangs is replaced on the next call. |
+| Concurrency slots | `$MAILRAG_MCP_MAX_GREP` (2), `$MAILRAG_MCP_MAX_LLM` (1), `$MAILRAG_MCP_MAX_OCR` (2) | How many `grep_email`, `answer_question` and `get_attachment` calls may run at once in one server process. Matters when sessions share a daemon: two scans share the GIL, and a local LM Studio serves one request at a time. Raise `MAX_LLM` for a remote endpoint that serves in parallel. A scan's deadline starts when it gets a slot. A call that cannot get a slot within `$MAILRAG_MCP_SLOT_WAIT_S` seconds (default 60) fails with a `busy` error instead of queueing, so a burst of slow calls cannot starve the cheap tools; `duration_s` in the usage log includes that wait. `get_attachment` takes an OCR slot only on a cache miss (and an LLM slot too when the extractor is `llm`), so cached reads never queue. |
 | Answer LLM endpoint | `$RAG_LLM_API_BASE` (alias `$RAG_LLM_BASE_URL`) → `http://localhost:1234/v1` | Used only by `answer_question`. See [`BACKENDS.md`](BACKENDS.md). |
 | Answer LLM key | `$RAG_LLM_API_KEY` → `lm-studio` placeholder | **Set this in the MCP server config if your endpoint enforces auth** — the `lm-studio` placeholder is for auth-less local servers and is rejected with a 401 otherwise (issue #83). The startup healthcheck names it on failure. |
 | Answer LLM model | `$RAG_LLM_MODEL` | Required for `answer_question`; the healthcheck names it when unset. |
@@ -441,8 +442,9 @@ Config mirrors `./mailrag ask` and is resolved from flags/environment:
 | Usage log arguments | `$MAILRAG_MCP_USAGE_ARGS` → `values` | `values` logs truncated argument values; `names` logs only names and types. |
 | Attachment OCR backend | `ocr` arg → `$RAG_ATTACH_EXTRACTOR` → `llm` | `$RAG_ATTACH_MAX_PAGES` bounds how many PDF pages OCR renders. |
 
-> **`answer_question` startup healthcheck.** The first `answer_question` call
-> verifies the LLM endpoint + key are reachable and authorized, and raises a
+> **`answer_question` healthcheck.** An `answer_question` call verifies the LLM
+> endpoint + key are reachable and authorized (a success is remembered for 5
+> minutes per endpoint and model, a failure never is), and raises a
 > clear `LLMHealthcheckError` (naming `RAG_LLM_API_KEY` / `RAG_LLM_API_BASE` /
 > `RAG_LLM_MODEL`) if not — instead of leaking an opaque provider 401. The
 > non-LLM tools (`search_email`, `grep_email`, `list_collections`,
@@ -462,7 +464,7 @@ Every Claude session normally starts its own `mailrag mcp`, each able to hold it
 - **Failure.** If the daemon dies mid-session, every attached session sees the connection close, and each session's MCP client has to reconnect (`/mcp` in Claude Code), which starts a fresh daemon. That is the cost of sharing; the in-process server only ever failed one session.
 - **Environment.** The daemon fixes its own `PATH` (adding the Homebrew directories, so `tesseract` is found) and `TMPDIR` (`~/.mailrag/run/tmp`) instead of inheriting the first session's. It loads the project `.env` only, never a parent directory's. Relative paths in settings resolve against the repo root. `MAILRAG_RUN_DIR` moves the run directory (keep it short: Unix socket paths are limited to about 100 bytes).
 - **Usage log.** Sessions append to one `mcp_usage.jsonl`. Each record is one short line written with a single append, which POSIX keeps whole across processes, so records do not interleave.
-- **Not yet.** Unless `MAILRAG_MCP_EMBED_WORKER=1` is set, the embedder is loaded inside the daemon, so its residual memory (about 0.6 GB in the single-process measurement) stays until the daemon exits. A long `grep_email` scan shares the GIL with other sessions. Both are tracked in the shared-server plan.
+- **Not yet.** Unless `MAILRAG_MCP_EMBED_WORKER=1` is set, the embedder is loaded inside the daemon, so its residual memory (about 0.6 GB in the single-process measurement) stays until the daemon exits. A long `grep_email` scan still shares the GIL with the other scans (at most two run at once, see the concurrency slots). Both are tracked in the shared-server plan.
 
 ## Noise signals (`attachments build`)
 
