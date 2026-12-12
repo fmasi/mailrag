@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from src.mcp_server import server
+from src.mcp_server.embedder_pool import get_shared_embedder
 
 
 class _FakeEmail:
@@ -140,7 +141,20 @@ class TestGetSearcher(unittest.TestCase):
         s2 = server.get_searcher("col", "http://q:6333", factory=factory)
         self.assertIs(s1, fake)
         self.assertIs(s2, fake)
-        factory.assert_called_once_with("col", mode="hybrid", qdrant_url="http://q:6333")
+        factory.assert_called_once_with(
+            "col",
+            mode="hybrid",
+            qdrant_url="http://q:6333",
+            embedder=get_shared_embedder(),
+        )
+
+    def test_every_searcher_shares_one_embedder(self):
+        factory = mock.Mock(side_effect=[_FakeSearcher([]), _FakeSearcher([]), _FakeSearcher([])])
+        server.get_searcher("a", "http://q:6333", "hybrid", factory=factory)
+        server.get_searcher("b", "http://q:6333", "hybrid", factory=factory)
+        server.get_searcher("a", "http://q:6333", "dense", factory=factory)
+        embedders = {c.kwargs["embedder"] for c in factory.call_args_list}
+        self.assertEqual(len(embedders), 1)
 
     def test_mode_is_part_of_cache_key_and_passed_to_factory(self):
         hybrid, dense = _FakeSearcher([]), _FakeSearcher([])
