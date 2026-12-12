@@ -41,6 +41,7 @@ import functools
 import logging
 import os
 import threading
+import time
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional
 
@@ -55,6 +56,7 @@ from src.llm.answer import answer_from_threads
 from src.mcp_server import usage
 from src.mcp_server.embedder_pool import get_shared_embedder
 from src.mcp_server.grep import grep_email as _grep_email
+from src.mcp_server.limits import GREP_SLOTS, LLM_SLOTS, OCR_SLOTS, limited
 from src.onboard import latest_manifest_collection
 from src.query.hybrid import build_hybrid_searcher
 
@@ -579,6 +581,7 @@ def get_thread(
         return _thread_to_full_dict(context, store=store, collection=resolved_collection)
 
 
+@limited(GREP_SLOTS)
 def grep_email(
     pattern: str,
     collection: Optional[str] = None,
@@ -626,6 +629,27 @@ def grep_email(
     return _grep_email(pattern, **kwargs)
 
 
+# The LLM healthcheck sends a real completion, which on LM Studio can load the
+# model. A success is remembered for a few minutes so a burst of answer_question
+# calls does not pay it each time. A failure is never remembered.
+HEALTHCHECK_TTL_SECONDS = 300.0
+_HEALTH_OK_UNTIL: dict = {}
+_HEALTH_LOCK = threading.Lock()
+
+
+def _ensure_llm_healthy() -> None:
+    from src.llm.client import healthcheck as _llm_healthcheck
+
+    key = (os.environ.get("RAG_LLM_API_BASE", ""), os.environ.get("RAG_LLM_MODEL", ""))
+    with _HEALTH_LOCK:
+        if _HEALTH_OK_UNTIL.get(key, 0.0) > time.monotonic():
+            return
+    _llm_healthcheck()  # raises on failure, so a failure is not recorded below
+    with _HEALTH_LOCK:
+        _HEALTH_OK_UNTIL[key] = time.monotonic() + HEALTHCHECK_TTL_SECONDS
+
+
+@limited(LLM_SLOTS)
 def answer_question(
     query: str,
     collection: Optional[str] = None,
@@ -665,9 +689,7 @@ def answer_question(
     if mode not in VALID_MODES:
         raise ValueError(f"mode must be one of {VALID_MODES}, got {mode!r}")
     if healthcheck:
-        from src.llm.client import healthcheck as _llm_healthcheck
-
-        _llm_healthcheck()
+        _ensure_llm_healthy()
     searcher = searcher or get_searcher(collection, mode=mode)
     # Materialise once: the SAME list feeds the answer and the sources, so the
     # two can never diverge (e.g. a generator consumed by answer_from_threads
@@ -921,6 +943,7 @@ def list_attachments(
             store.close()
 
 
+@limited(OCR_SLOTS)
 def get_attachment(
     sha256: str,
     ocr: Optional[str] = None,

@@ -23,11 +23,13 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
 DEFAULT_IDLE_SECONDS = 600.0
+MEMO_SIZE = 16
 IDLE_ENV = "MAILRAG_MCP_EMBEDDER_IDLE_S"
 
 
@@ -82,6 +84,11 @@ class SharedEmbedder:
         self._last_used = 0.0
         self._watcher: Optional[threading.Thread] = None
         self.loads = 0
+        # Hybrid search encodes the same query text once for the dense leg and once
+        # for the sparse leg, each a full forward pass that keeps half the result.
+        # Remember the last few single-text encodes so the second is free. Held in
+        # memory only, and dropped when the model is released.
+        self._memo: "OrderedDict[tuple, Tuple[Any, List[Dict[str, float]]]]" = OrderedDict()
 
     @property
     def loaded(self) -> bool:
@@ -90,14 +97,27 @@ class SharedEmbedder:
     def encode(
         self, texts: List[str], batch_size: int = 32, max_length: int = 512
     ) -> Tuple[Any, List[Dict[str, float]]]:
+        key = (tuple(texts), batch_size, max_length) if len(texts) == 1 else None
         with self._lock:
+            if key is not None and key in self._memo:
+                self._memo.move_to_end(key)
+                self._last_used = self._clock()
+                dense, sparse = self._memo[key]
+                return dense.copy(), [dict(row) for row in sparse]
             if self._model is None:
                 self._model = self._loader()
                 self.loads += 1
                 log.info("embedder loaded (load #%d)", self.loads)
                 self._ensure_watcher()
             try:
-                return self._model.encode(texts, batch_size=batch_size, max_length=max_length)
+                dense, sparse = self._model.encode(
+                    texts, batch_size=batch_size, max_length=max_length
+                )
+                if key is not None:
+                    self._memo[key] = (dense.copy(), [dict(row) for row in sparse])
+                    while len(self._memo) > MEMO_SIZE:
+                        self._memo.popitem(last=False)
+                return dense, sparse
             except Exception:
                 # A worker that died or timed out must not stay installed: drop it
                 # so the next call starts a fresh one instead of failing forever.
@@ -121,6 +141,7 @@ class SharedEmbedder:
     def release(self) -> None:
         with self._lock:
             model, self._model = self._model, None
+            self._memo.clear()
         if model is None:
             return
         if getattr(model, "is_worker", False):
