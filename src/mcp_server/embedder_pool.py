@@ -11,8 +11,9 @@ anything.
 instance, the model loads on the first ``encode`` (not at construction), and it
 is dropped again after ``MAILRAG_MCP_EMBEDDER_IDLE_S`` seconds without use
 (default 600; ``0`` keeps it loaded for good). The next search pays a reload.
-The Python/torch runtime (~1 GB) stays resident either way; only the weights
-and the accelerator cache are released.
+In-process, the Python/torch runtime stays resident after a release; only the
+weights and the accelerator cache go. With ``MAILRAG_MCP_EMBED_WORKER=1`` the
+model lives in a child process that is ended instead, which returns everything.
 """
 
 from __future__ import annotations
@@ -97,6 +98,13 @@ class SharedEmbedder:
                 self._ensure_watcher()
             try:
                 return self._model.encode(texts, batch_size=batch_size, max_length=max_length)
+            except Exception:
+                # A worker that died or timed out must not stay installed: drop it
+                # so the next call starts a fresh one instead of failing forever.
+                if getattr(self._model, "alive", True) is False:
+                    dead, self._model = self._model, None
+                    dead.close()
+                raise
             finally:
                 self._last_used = self._clock()
 
@@ -112,11 +120,15 @@ class SharedEmbedder:
 
     def release(self) -> None:
         with self._lock:
-            if self._model is None:
-                return
-            self._model = None
-        gc.collect()
-        _release_accelerator_cache()
+            model, self._model = self._model, None
+        if model is None:
+            return
+        if getattr(model, "is_worker", False):
+            model.close()  # a worker process: ending it returns all of its memory
+        else:
+            del model
+            gc.collect()
+            _release_accelerator_cache()  # imports torch, so never for a worker
         log.info("embedder released")
 
     def _ensure_watcher(self) -> None:
@@ -146,6 +158,10 @@ class SharedEmbedder:
 
 
 def _default_loader() -> Any:
+    from src.mcp_shared.embed_worker import WorkerEmbedder, worker_enabled
+
+    if worker_enabled():
+        return WorkerEmbedder()
     from src.ingest.embedder import BgeM3Embedder
 
     return BgeM3Embedder()
