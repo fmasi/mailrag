@@ -413,6 +413,8 @@ precedence order:
 5. the **latest onboarding manifest** (`latest_manifest_collection`), only when no
    corpus profile is recorded at all.
 
+`grep_email` follows the same order, so a server started with `--collection` greps only that corpus unless the call names another.
+
 With several corpora configured and none of the first three set, the tool
 refuses and names the options: answering from the wrong corpus would mix them
 silently. If nothing resolves, it returns a clear error

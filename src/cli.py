@@ -390,8 +390,9 @@ def _configure_usage(p):
 def _cmd_mcp(args):
     """Run the stdio MCP server exposing search_email / answer_question.
 
-    CLI flags are surfaced to the server via env vars (the server resolves all
-    config from the environment, mirroring `mailrag ask`)."""
+    ``--collection`` is passed to the server as its session default (never put in
+    the environment, which is shared by the whole process); ``--qdrant-url`` goes
+    through the environment, mirroring `mailrag ask`."""
     if args.qdrant_url:
         os.environ["MAILRAG_QDRANT_URL"] = args.qdrant_url
     from src.mcp_server.server import serve

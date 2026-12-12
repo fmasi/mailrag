@@ -413,7 +413,7 @@ def list_collections(qdrant_url: Optional[str] = None, *, client=None) -> List[D
     reports a cheap ``points_count`` when available (``None`` if that per-collection
     call fails). ``is_default`` marks the collection a call without ``collection``
     would use (:func:`resolve_collection`). With several corpora configured and no
-    ``$MAILRAG_COLLECTION`` there is no default, and no row is flagged.
+    ``--collection`` or ``$MAILRAG_COLLECTION`` there is no default, and no row is flagged.
 
     ``client`` is injectable for tests. Raises ``ValueError`` with a clear message
     when Qdrant is unreachable, rather than crashing.
@@ -595,6 +595,10 @@ def grep_email(
 
     Raises ``ValueError`` on a blank pattern, an invalid regex, or a missing corpus.
     """
+    # Same precedence as every other tool. Without it, a server started with
+    # --collection work-rag grepped the whole shared .eml root, work and personal
+    # mail together, whenever the caller left `collection` out.
+    collection = collection or _SESSION_DEFAULT.get() or os.environ.get("MAILRAG_COLLECTION")
     kwargs: Dict[str, Any] = {"collection": collection, "max_matches": max_matches, "regex": regex}
     if max_files is not None:
         kwargs["max_files"] = max_files

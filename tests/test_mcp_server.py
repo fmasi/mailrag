@@ -8,6 +8,7 @@ correctly, map the results, resolve config, and register the expected tool surfa
 import asyncio
 import os
 import unittest
+from contextlib import contextmanager
 from unittest import mock
 
 from src.mcp_server import server
@@ -971,8 +972,28 @@ class TestGetAttachment(unittest.TestCase):
         self.assertTrue(store.closed)
 
 
+@contextmanager
+def _no_store(_collection=None):
+    yield None
+
+
 class TestSessionDefaultCollection(unittest.TestCase):
     """--collection is a per-server default, never a process-wide env mutation."""
+
+    def setUp(self):
+        # Keep the conftest isolation (HOME, attachment store); only drop the one
+        # variable under test, and never write to the real usage log or store.
+        env = mock.patch.dict("os.environ", {})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("MAILRAG_COLLECTION", None)
+        for target, new in (
+            ("src.mcp_server.usage.record", mock.Mock()),
+            ("src.mcp_server.server._attachment_store", _no_store),
+        ):
+            p = mock.patch(target, new)
+            p.start()
+            self.addCleanup(p.stop)
 
     def _resolved_inside_search(self, srv):
         seen = []
@@ -986,18 +1007,42 @@ class TestSessionDefaultCollection(unittest.TestCase):
         return seen
 
     def test_two_servers_in_one_process_keep_their_own_default(self):
-        with mock.patch.dict("os.environ", {}, clear=True):
-            work = server.build_server("work-col")
-            personal = server.build_server("personal-col")
-            self.assertEqual(self._resolved_inside_search(work), ["work-col"])
-            self.assertEqual(self._resolved_inside_search(personal), ["personal-col"])
-            self.assertEqual(self._resolved_inside_search(work), ["work-col"])
+        work = server.build_server("work-col")
+        personal = server.build_server("personal-col")
+        self.assertEqual(self._resolved_inside_search(work), ["work-col"])
+        self.assertEqual(self._resolved_inside_search(personal), ["personal-col"])
+        self.assertEqual(self._resolved_inside_search(work), ["work-col"])
 
-    def test_default_does_not_outlive_the_call(self):
-        with mock.patch.dict("os.environ", {}, clear=True):
-            self._resolved_inside_search(server.build_server("work-col"))
-            self.assertIsNone(server._SESSION_DEFAULT.get())
-            self.assertNotIn("MAILRAG_COLLECTION", os.environ)
+    def test_default_is_restored_after_the_call_even_when_it_raises(self):
+        def boom():
+            self.assertEqual(server._SESSION_DEFAULT.get(), "work-col")
+            raise RuntimeError("tool failed")
+
+        with self.assertRaises(RuntimeError):
+            server._session_scoped("work-col")(boom)()
+        self.assertIsNone(server._SESSION_DEFAULT.get())
+        self.assertNotIn("MAILRAG_COLLECTION", os.environ)
+
+    def test_no_default_leaves_the_function_untouched(self):
+        def fn():
+            return 1
+
+        self.assertIs(server._session_scoped(None)(fn), fn)
+
+    def test_tool_schemas_are_the_same_with_and_without_a_default(self):
+        def schemas(srv):
+            return {t.name: t.input_schema for t in asyncio.run(srv.list_tools())}
+
+        self.assertEqual(schemas(server.build_server("work-col")), schemas(server.build_server()))
+
+    def test_grep_without_a_collection_uses_the_session_default(self):
+        token = server._SESSION_DEFAULT.set("work-col")
+        self.addCleanup(server._SESSION_DEFAULT.reset, token)
+        with mock.patch("src.mcp_server.server._grep_email", return_value={}) as grep:
+            server.grep_email("needle")
+            server.grep_email("needle", collection="other")
+        self.assertEqual(grep.call_args_list[0].kwargs["collection"], "work-col")
+        self.assertEqual(grep.call_args_list[1].kwargs["collection"], "other")
 
     def test_explicit_argument_beats_the_session_default(self):
         token = server._SESSION_DEFAULT.set("work-col")
