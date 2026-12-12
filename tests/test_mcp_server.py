@@ -6,6 +6,7 @@ correctly, map the results, resolve config, and register the expected tool surfa
 """
 
 import asyncio
+import os
 import unittest
 from unittest import mock
 
@@ -970,6 +971,77 @@ class TestGetAttachment(unittest.TestCase):
         self.assertTrue(store.closed)
 
 
+class TestSessionDefaultCollection(unittest.TestCase):
+    """--collection is a per-server default, never a process-wide env mutation."""
+
+    def _resolved_inside_search(self, srv):
+        seen = []
+
+        def fake_get_searcher(collection=None, **_kw):
+            seen.append(server.resolve_collection(collection))
+            return _FakeSearcher(_threads())
+
+        with mock.patch("src.mcp_server.server.get_searcher", side_effect=fake_get_searcher):
+            asyncio.run(srv.call_tool("search_email", {"query": "q", "top_k": 1}))
+        return seen
+
+    def test_two_servers_in_one_process_keep_their_own_default(self):
+        with mock.patch.dict("os.environ", {}, clear=True):
+            work = server.build_server("work-col")
+            personal = server.build_server("personal-col")
+            self.assertEqual(self._resolved_inside_search(work), ["work-col"])
+            self.assertEqual(self._resolved_inside_search(personal), ["personal-col"])
+            self.assertEqual(self._resolved_inside_search(work), ["work-col"])
+
+    def test_default_does_not_outlive_the_call(self):
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self._resolved_inside_search(server.build_server("work-col"))
+            self.assertIsNone(server._SESSION_DEFAULT.get())
+            self.assertNotIn("MAILRAG_COLLECTION", os.environ)
+
+    def test_explicit_argument_beats_the_session_default(self):
+        token = server._SESSION_DEFAULT.set("work-col")
+        self.addCleanup(server._SESSION_DEFAULT.reset, token)
+        self.assertEqual(server.resolve_collection("other"), "other")
+
+    def test_session_default_beats_the_environment(self):
+        token = server._SESSION_DEFAULT.set("work-col")
+        self.addCleanup(server._SESSION_DEFAULT.reset, token)
+        with mock.patch.dict("os.environ", {"MAILRAG_COLLECTION": "env-col"}):
+            self.assertEqual(server.resolve_collection(None), "work-col")
+
+    def test_no_session_default_falls_back_to_the_environment(self):
+        with mock.patch.dict("os.environ", {"MAILRAG_COLLECTION": "env-col"}):
+            self.assertEqual(server.resolve_collection(None), "env-col")
+            self.assertEqual(self._resolved_inside_search(server.build_server()), ["env-col"])
+
+    def test_list_collections_flags_the_session_default(self):
+        client = mock.Mock()
+        client.get_collections.return_value.collections = [
+            mock.Mock(**{"name": "a"}),
+            mock.Mock(**{"name": "b"}),
+        ]
+        for c, n in zip(client.get_collections.return_value.collections, "ab"):
+            c.name = n
+        client.count.return_value.count = 1
+        token = server._SESSION_DEFAULT.set("b")
+        self.addCleanup(server._SESSION_DEFAULT.reset, token)
+        rows = server.list_collections(client=client)
+        self.assertEqual({r["name"]: r["is_default"] for r in rows}, {"a": False, "b": True})
+
+    def test_cli_passes_collection_to_serve_and_leaves_the_environment_alone(self):
+        from src import cli
+
+        args = mock.Mock(collection="work-col", qdrant_url=None)
+        with (
+            mock.patch.dict("os.environ", {}, clear=True),
+            mock.patch("src.mcp_server.server.serve") as serve,
+        ):
+            cli._cmd_mcp(args)
+            self.assertNotIn("MAILRAG_COLLECTION", os.environ)
+        serve.assert_called_once_with("work-col")
+
+
 class TestServerRegistration(unittest.TestCase):
     def test_tools_registered_with_expected_names_and_schema(self):
         srv = server.build_server()
@@ -1180,7 +1252,7 @@ class TestServerRegistration(unittest.TestCase):
 
 
 class TestCliWiring(unittest.TestCase):
-    def test_mcp_verb_invokes_serve_and_sets_env(self):
+    def test_mcp_verb_passes_collection_to_serve_and_sets_qdrant_env(self):
         from src import cli
 
         with (
@@ -1191,10 +1263,8 @@ class TestCliWiring(unittest.TestCase):
                 ["mcp", "--collection", "work-rag", "--qdrant-url", "http://localhost:6333"]
             )
             self.assertEqual(rc, 0)
-            serve.assert_called_once()
-            import os
-
-            self.assertEqual(os.environ["MAILRAG_COLLECTION"], "work-rag")
+            serve.assert_called_once_with("work-rag")
+            self.assertNotIn("MAILRAG_COLLECTION", os.environ)
             self.assertEqual(os.environ["MAILRAG_QDRANT_URL"], "http://localhost:6333")
 
 

@@ -392,13 +392,13 @@ def _cmd_mcp(args):
 
     CLI flags are surfaced to the server via env vars (the server resolves all
     config from the environment, mirroring `mailrag ask`)."""
-    if args.collection:
-        os.environ["MAILRAG_COLLECTION"] = args.collection
     if args.qdrant_url:
         os.environ["MAILRAG_QDRANT_URL"] = args.qdrant_url
     from src.mcp_server.server import serve
 
-    serve()  # blocks, serving over stdio until the client disconnects
+    # The collection goes in as this server's session default, not into the
+    # environment: the env is process-wide and would leak across sessions.
+    serve(args.collection)  # blocks, serving over stdio until the client disconnects
     return 0
 
 

@@ -407,12 +407,13 @@ When a tool is called **without** a `collection`, the corpus is resolved in this
 precedence order:
 
 1. the **`collection`** argument (when given);
-2. the **`$MAILRAG_COLLECTION`** environment variable;
-3. the **single corpus** configured on this machine, when there is exactly one;
-4. the **latest onboarding manifest** (`latest_manifest_collection`), only when no
+2. the server's **`--collection`** flag, held per server, never copied into the environment;
+3. the **`$MAILRAG_COLLECTION`** environment variable;
+4. the **single corpus** configured on this machine, when there is exactly one;
+5. the **latest onboarding manifest** (`latest_manifest_collection`), only when no
    corpus profile is recorded at all.
 
-With several corpora configured and neither of the first two set, the tool
+With several corpora configured and none of the first three set, the tool
 refuses and names the options: answering from the wrong corpus would mix them
 silently. If nothing resolves, it returns a clear error
 (`no email collection configured: set MAILRAG_COLLECTION or run 'mailrag onboard' first`)

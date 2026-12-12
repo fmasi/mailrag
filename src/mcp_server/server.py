@@ -22,7 +22,7 @@ any indexed corpus; searchers are cached per ``(collection, url, mode)``.
 
 Configuration mirrors the CLI ``mailrag ask`` path:
 
-* Collection — ``collection`` arg > ``MAILRAG_COLLECTION`` env > the most recent
+* Collection — ``collection`` arg > the server's ``--collection`` > ``MAILRAG_COLLECTION`` env > the most recent
   onboarding manifest (``latest_manifest_collection``). A clear error is raised
   when neither is available, so the server never crashes on a missing corpus.
 * Qdrant URL — ``MAILRAG_QDRANT_URL`` (a dedicated override that wins so the
@@ -36,6 +36,8 @@ configured through the usual ``RAG_*`` env vars (see ``src.llm.client``).
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import logging
 import os
 from contextlib import contextmanager
@@ -72,10 +74,46 @@ HARD_SEARCH_MAX_CHARS = 4000
 _SEARCHER_CACHE: dict = {}
 
 
+# The default collection of the session whose tool call is running. A context
+# variable rather than an env var: the env is shared by everything in the process,
+# so a server shared between sessions (one default each) would leak one session's
+# default into another's calls. Set per call by ``_session_scoped``.
+_SESSION_DEFAULT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "mailrag_session_default_collection", default=None
+)
+
+
+def _session_scoped(default_collection: Optional[str]) -> Callable:
+    """Decorator factory: run a tool with ``default_collection`` as the session default.
+
+    ``None`` leaves the function untouched. The value is set around the call and
+    restored after, so concurrent calls from different sessions never see each
+    other's default. ``functools.wraps`` keeps the signature and docstring the
+    SDK builds the tool schema from.
+    """
+
+    def decorate(fn: Callable) -> Callable:
+        if not default_collection:
+            return fn
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            token = _SESSION_DEFAULT.set(default_collection)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _SESSION_DEFAULT.reset(token)
+
+        return wrapper
+
+    return decorate
+
+
 def resolve_collection(collection: Optional[str] = None) -> str:
     """Resolve the collection to query.
 
-    Precedence: explicit arg > ``$MAILRAG_COLLECTION`` > the single corpus on
+    Precedence: explicit arg > the session default (``--collection``) >
+    ``$MAILRAG_COLLECTION`` > the single corpus on
     this machine.
 
     There is deliberately **no silent fallback when more than one corpus
@@ -86,7 +124,7 @@ def resolve_collection(collection: Optional[str] = None) -> str:
     passes it on every call. Asking for two corpora deliberately is still fine;
     being given one by accident is not.
     """
-    coll = collection or os.environ.get("MAILRAG_COLLECTION")
+    coll = collection or _SESSION_DEFAULT.get() or os.environ.get("MAILRAG_COLLECTION")
     if coll:
         return coll
 
@@ -917,7 +955,7 @@ def get_attachment(
             store.close()
 
 
-def build_server():
+def build_server(default_collection: Optional[str] = None):
     """Construct the ``MCPServer`` with the mailrag tools registered.
 
     Imported lazily so importing this module (e.g. for unit tests of the pure
@@ -937,8 +975,10 @@ def build_server():
     from mcp.server import MCPServer
 
     server = MCPServer(SERVER_NAME)
+    scoped = _session_scoped(default_collection)
 
     @server.tool(name="list_collections")
+    @scoped
     @usage.instrument("list_collections")
     def _tool_list_collections() -> List[Dict[str, Any]]:
         """Discover the indexed email corpora available on the Qdrant instance.
@@ -951,6 +991,7 @@ def build_server():
         return list_collections()
 
     @server.tool(name="search_email")
+    @scoped
     @usage.instrument("search_email")
     def _tool_search_email(
         query: str,
@@ -984,6 +1025,7 @@ def build_server():
         )
 
     @server.tool(name="get_thread")
+    @scoped
     @usage.instrument("get_thread")
     def _tool_get_thread(
         thread_id: str,
@@ -1000,6 +1042,7 @@ def build_server():
         return get_thread(thread_id, collection=collection, mode=mode)
 
     @server.tool(name="grep_email")
+    @scoped
     @usage.instrument("grep_email")
     def _tool_grep_email(
         pattern: str,
@@ -1057,6 +1100,7 @@ def build_server():
         )
 
     @server.tool(name="answer_question")
+    @scoped
     @usage.instrument("answer_question")
     def _tool_answer_question(
         query: str,
@@ -1073,6 +1117,7 @@ def build_server():
         return answer_question(query, collection=collection, k=k)
 
     @server.tool(name="list_attachments")
+    @scoped
     @usage.instrument("list_attachments")
     def _tool_list_attachments(
         thread_id: Optional[str] = None,
@@ -1129,6 +1174,7 @@ def build_server():
         )
 
     @server.tool(name="get_attachment")
+    @scoped
     @usage.instrument("get_attachment")
     def _tool_get_attachment(
         sha256: str, ocr: Optional[str] = None, collection: Optional[str] = None
@@ -1156,9 +1202,9 @@ def build_server():
     return server
 
 
-def serve() -> None:
+def serve(default_collection: Optional[str] = None) -> None:
     """Run the MCP server over stdio (blocking). Entry point for the launcher."""
-    build_server().run(transport="stdio")
+    build_server(default_collection).run(transport="stdio")
 
 
 if __name__ == "__main__":  # pragma: no cover
