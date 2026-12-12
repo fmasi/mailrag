@@ -12,7 +12,7 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, List, Optional
+from typing import Any, Callable, ContextManager, List, Optional
 
 from src.attachments.extract import (
     ExtractResult,
@@ -101,6 +101,9 @@ class AttachmentMeta:
 class AttachmentStore:
     def __init__(self, root: str):
         self.root = os.path.abspath(os.path.expanduser(root))
+        # Optional ``extractor name -> context manager`` wrapped around a cache-miss
+        # extraction, so a server can bound how many run at once. None: no bound.
+        self.extract_guard: Optional[Callable[[str], ContextManager[Any]]] = None
         self._blobs = os.path.join(self.root, "blobs")
         os.makedirs(self._blobs, exist_ok=True)
         self._conn = sqlite3.connect(os.path.join(self.root, "index.db"))
@@ -509,7 +512,14 @@ class AttachmentStore:
         name = extractor or default_extractor_name()
         result = None if force else self._cached_text(sha256, name)
         if result is None:
-            result = self._extract_and_cache(sha256, name, row)
+            guard = self.extract_guard
+            if guard is None:
+                result = self._extract_and_cache(sha256, name, row)
+            else:
+                # A cache miss is the only slow path (OCR, a vision model); a caller
+                # that must bound it supplies a context manager keyed on the extractor.
+                with guard(name):
+                    result = self._extract_and_cache(sha256, name, row)
         return {
             "sha256": sha256,
             "filename": row["filename"],

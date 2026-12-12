@@ -123,6 +123,7 @@ class SharedEmbedder:
                 # so the next call starts a fresh one instead of failing forever.
                 if getattr(self._model, "alive", True) is False:
                     dead, self._model = self._model, None
+                    self._memo.clear()
                     dead.close()
                 raise
             finally:

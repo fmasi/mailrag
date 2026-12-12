@@ -56,7 +56,7 @@ from src.llm.answer import answer_from_threads
 from src.mcp_server import usage
 from src.mcp_server.embedder_pool import get_shared_embedder
 from src.mcp_server.grep import grep_email as _grep_email
-from src.mcp_server.limits import GREP_SLOTS, LLM_SLOTS, OCR_SLOTS, limited
+from src.mcp_server.limits import GREP_SLOTS, LLM_SLOTS, OCR_SLOTS, hold, limited
 from src.onboard import latest_manifest_collection
 from src.query.hybrid import build_hybrid_searcher
 
@@ -638,9 +638,10 @@ _HEALTH_LOCK = threading.Lock()
 
 
 def _ensure_llm_healthy() -> None:
+    from src.llm.client import default_model, resolve_llm_api_base
     from src.llm.client import healthcheck as _llm_healthcheck
 
-    key = (os.environ.get("RAG_LLM_API_BASE", ""), os.environ.get("RAG_LLM_MODEL", ""))
+    key = (resolve_llm_api_base(), default_model())
     with _HEALTH_LOCK:
         if _HEALTH_OK_UNTIL.get(key, 0.0) > time.monotonic():
             return
@@ -649,7 +650,6 @@ def _ensure_llm_healthy() -> None:
         _HEALTH_OK_UNTIL[key] = time.monotonic() + HEALTHCHECK_TTL_SECONDS
 
 
-@limited(LLM_SLOTS)
 def answer_question(
     query: str,
     collection: Optional[str] = None,
@@ -688,14 +688,23 @@ def answer_question(
         raise ValueError("k must be >= 1")
     if mode not in VALID_MODES:
         raise ValueError(f"mode must be one of {VALID_MODES}, got {mode!r}")
-    if healthcheck:
-        _ensure_llm_healthy()
     searcher = searcher or get_searcher(collection, mode=mode)
     # Materialise once: the SAME list feeds the answer and the sources, so the
     # two can never diverge (e.g. a generator consumed by answer_from_threads
     # before sources is computed).
     contexts = list(searcher.search_threads(query))
-    answer = answer_from_threads(query, contexts, k=k)
+    # The LLM slot covers only the LLM work, not retrieval (which may load the
+    # embedder), so a cold search never holds up another session's answer.
+    with hold(LLM_SLOTS):
+        if healthcheck:
+            _ensure_llm_healthy()
+        try:
+            answer = answer_from_threads(query, contexts, k=k)
+        except Exception:
+            # A pass remembered for minutes would hide the clear healthcheck message
+            # if the LLM has since gone down; forget it so the next call re-checks.
+            _HEALTH_OK_UNTIL.clear()
+            raise
     sources = [{"thread_id": c.thread_id, "subject": c.subject} for c in contexts[:k]]
     return {"answer": answer, "sources": sources}
 
@@ -943,7 +952,13 @@ def list_attachments(
             store.close()
 
 
-@limited(OCR_SLOTS)
+def _extract_guard(extractor: str):
+    """Slots to hold while extracting on a cache miss: OCR always, the LLM as well when
+    the extractor is the vision model. Always OCR first, then LLM, so two callers can
+    never each hold what the other waits for."""
+    return hold(OCR_SLOTS, LLM_SLOTS) if extractor == "llm" else hold(OCR_SLOTS)
+
+
 def get_attachment(
     sha256: str,
     ocr: Optional[str] = None,
@@ -972,6 +987,9 @@ def get_attachment(
     if store is None:
         assert_no_legacy_shared_store()
         store = AttachmentStore(resolve_attach_store(collection=_attachment_collection(collection)))
+    if hasattr(store, "extract_guard"):  # the real store; test doubles may lack it
+        # Only a cache miss is slow, so only that is bounded; cached reads never queue.
+        store.extract_guard = _extract_guard
     try:
         try:
             fetched = store.fetch(sha256, extractor=ocr)

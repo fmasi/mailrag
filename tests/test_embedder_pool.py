@@ -166,6 +166,23 @@ class TestQueryMemo(unittest.TestCase):
         emb.encode(["private question"])
         self.assertEqual(len(calls), 2)
 
+    def test_a_dead_worker_being_dropped_also_forgets_queries(self):
+        class Dead:
+            alive = False
+
+            def encode(self, texts, batch_size=32, max_length=512):
+                raise RuntimeError("worker gone")
+
+            def close(self):
+                pass
+
+        emb = SharedEmbedder(loader=Dead, idle_seconds=60, start_watcher=False)
+        emb._memo[(("secret",), 32, 512)] = ([[0.0]], [{}])
+        with self.assertRaises(RuntimeError):
+            emb.encode(["other"])
+        self.assertFalse(emb.loaded)
+        self.assertEqual(len(emb._memo), 0)
+
     def test_a_memo_hit_still_counts_as_use(self):
         clock = _Clock()
         emb = SharedEmbedder(
