@@ -233,13 +233,15 @@ def get_searcher(
     coll = resolve_collection(collection)
     url = resolve_qdrant_url(qdrant_url)
     key = (coll, url, mode)
-    with _SEARCHER_LOCK:
-        searcher = _SEARCHER_CACHE.get(key)
-        if searcher is None:
-            # One lazily loaded bge-m3 for the whole process: a searcher per
-            # (collection, mode) used to load its own ~1.1 GB copy of the weights.
-            searcher = factory(coll, mode=mode, qdrant_url=url, embedder=get_shared_embedder())
-            _SEARCHER_CACHE[key] = searcher
+    searcher = _SEARCHER_CACHE.get(key)  # cached keys never wait behind a slow build
+    if searcher is None:
+        with _SEARCHER_LOCK:
+            searcher = _SEARCHER_CACHE.get(key)
+            if searcher is None:
+                # One lazily loaded bge-m3 for the whole process: a searcher per
+                # (collection, mode) used to load its own ~1.1 GB copy of the weights.
+                searcher = factory(coll, mode=mode, qdrant_url=url, embedder=get_shared_embedder())
+                _SEARCHER_CACHE[key] = searcher
     return searcher
 
 

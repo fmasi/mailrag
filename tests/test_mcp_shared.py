@@ -114,6 +114,7 @@ class _DaemonHarness:
         deadline = time.monotonic() + 5
         while not self.paths.socket.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
+        assert self.paths.socket.exists(), "test daemon did not bind"
         return self
 
     def stop(self):
@@ -124,6 +125,7 @@ class _DaemonHarness:
         sock.settimeout(5)
         sock.connect(str(self.paths.socket))
         forwarder.handshake(sock, collection)
+        sock.settimeout(5)  # handshake() clears it; a stalled daemon must fail, not hang
         return _Session(sock)
 
 
@@ -212,6 +214,50 @@ class TestDaemon(unittest.TestCase):
             for sess in (a, b, a):
                 sess.call("tools/call", {"name": "search_email", "arguments": {"query": "q"}})
         self.assertEqual(seen, ["work-col", "personal-col", "work-col"])
+
+    def test_defaults_stay_separate_while_calls_overlap(self):
+        """The safety claim of the shared server: two sessions mid-call at the same time."""
+        a_inside, release_a = threading.Event(), threading.Event()
+        seen = {}
+
+        def fake_get_searcher(collection=None, **_kw):
+            who = mcp_server.resolve_collection(collection)
+            if who == "work-col":
+                a_inside.set()
+                self.assertTrue(release_a.wait(5))
+                seen["a_after_wait"] = mcp_server.resolve_collection(None)
+            else:
+                seen["b"] = who
+            return _FakeSearcher()
+
+        a, b = self.h.connect("work-col"), self.h.connect("personal-col")
+        a.initialize()
+        b.initialize()
+        with (
+            mock.patch("src.mcp_server.server.get_searcher", side_effect=fake_get_searcher),
+            mock.patch("src.mcp_server.server._attachment_store") as store,
+        ):
+            store.return_value.__enter__.return_value = None
+            call_a = threading.Thread(
+                target=lambda: a.call(
+                    "tools/call", {"name": "search_email", "arguments": {"query": "q"}}
+                )
+            )
+            call_a.start()
+            self.assertTrue(a_inside.wait(5))
+            b.call("tools/call", {"name": "search_email", "arguments": {"query": "q"}})  # during A
+            release_a.set()
+            call_a.join(5)
+        self.assertEqual(seen, {"b": "personal-col", "a_after_wait": "work-col"})
+
+    def test_a_peer_that_never_sends_a_handshake_does_not_keep_the_daemon_alive(self):
+        with mock.patch.object(daemon, "HANDSHAKE_TIMEOUT_SECONDS", 0.3):
+            h = _DaemonHarness(idle=0.4).start()
+            self.addCleanup(h.stop)
+            silent = socket.socket(socket.AF_UNIX)
+            silent.connect(str(h.paths.socket))
+            self.addCleanup(silent.close)
+            self.assertTrue(h.done.wait(5), "a silent connection kept the daemon alive")
 
     def test_a_bad_handshake_is_refused_and_does_not_kill_the_daemon(self):
         sock = socket.socket(socket.AF_UNIX)
@@ -317,6 +363,27 @@ class TestConnectOrSpawn(unittest.TestCase):
         forwarder.connect_or_spawn("t", self.paths, self.spawner(calls)).close()
         self.assertEqual(len(calls), 1)
 
+    def test_a_live_lock_holder_keeps_its_socket(self):
+        held = daemon.acquire_daemon_lock(self.paths.daemon_lock)
+        self.addCleanup(os.close, held)
+        stale_looking = socket.socket(socket.AF_UNIX)
+        stale_looking.bind(str(self.paths.socket))
+        stale_looking.close()
+        with self.assertRaises(forwarder.Unavailable):
+            forwarder.connect_or_spawn("t", self.paths, lambda *_: None, wait_seconds=0.3)
+        self.assertTrue(
+            self.paths.socket.exists(), "a socket whose daemon holds the lock was removed"
+        )
+
+    def test_a_daemon_that_exits_before_binding_fails_fast(self):
+        proc = mock.Mock()
+        proc.poll.return_value = 3
+        proc.returncode = 3
+        started = time.monotonic()
+        with self.assertRaises(forwarder.Unavailable):
+            forwarder.connect_or_spawn("t", self.paths, lambda *_: proc, wait_seconds=30)
+        self.assertLess(time.monotonic() - started, 3)
+
     def test_gives_up_when_the_daemon_never_appears(self):
         with self.assertRaises(forwarder.Unavailable):
             forwarder.connect_or_spawn("t", self.paths, lambda *_: None, wait_seconds=0.3)
@@ -402,8 +469,23 @@ class TestArgsAndFallback(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), "[]")
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestFingerprintFollowsEnvReferences(unittest.TestCase):
+    def test_the_target_of_an_env_reference_counts(self):
+        a = common.relevant_env({"RAG_LLM_API_KEY": "env:MY_KEY", "MY_KEY": "one"})
+        b = common.relevant_env({"RAG_LLM_API_KEY": "env:MY_KEY", "MY_KEY": "two"})
+        self.assertNotEqual(a, b)
+
+
+class TestDaemonEnvironment(unittest.TestCase):
+    def test_path_and_tmpdir_are_fixed_by_the_daemon_not_the_spawning_session(self):
+        base = _short_dir()
+        self.addCleanup(shutil.rmtree, base, True)
+        with mock.patch.dict("os.environ", {"PATH": "/odd/bin", "TMPDIR": "/gone"}):
+            daemon._prepare_environment(base)
+            self.assertIn("/opt/homebrew/bin", os.environ["PATH"].split(os.pathsep))
+            self.assertIn("/odd/bin", os.environ["PATH"].split(os.pathsep))
+            self.assertEqual(os.environ["TMPDIR"], str(base / "tmp"))
+            self.assertEqual(stat.S_IMODE((base / "tmp").stat().st_mode), 0o700)
 
 
 class TestEnvironmentIsInTheFingerprint(unittest.TestCase):
@@ -411,7 +493,9 @@ class TestEnvironmentIsInTheFingerprint(unittest.TestCase):
     session shares, or two sessions with different settings would silently share one.
     Catches a new ``os.environ`` / ``os.getenv`` read with a literal name."""
 
-    NOT_ON_THE_MCP_PATH = {"PERPLEXITY_API_KEY"}  # src/config, used by prospecting tooling
+    # PERPLEXITY_API_KEY: src/config, prospecting tooling. PATH and TMPDIR: the daemon
+    # sets both itself (daemon._prepare_environment), so the spawning session's never count.
+    NOT_ON_THE_MCP_PATH = {"PERPLEXITY_API_KEY", "PATH", "TMPDIR"}
 
     def test_every_literal_env_read_in_src_is_covered(self):
         import re
@@ -430,3 +514,7 @@ class TestEnvironmentIsInTheFingerprint(unittest.TestCase):
             {},
             "add the prefix to src/mcp_shared/common.py ENV_PREFIXES, or list the name here with why",
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from src.mcp_shared.common import (
     Paths,
@@ -32,7 +32,7 @@ from src.mcp_shared.common import (
     repo_root,
 )
 
-SPAWN_WAIT_SECONDS = 30.0
+SPAWN_WAIT_SECONDS = 15.0
 ACK_WAIT_SECONDS = 10.0
 
 
@@ -68,12 +68,12 @@ def _try_connect(path: str) -> Optional[socket.socket]:
         raise
 
 
-def spawn_daemon(fp: str, paths: Paths) -> None:
+def spawn_daemon(fp: str, paths: Paths) -> "subprocess.Popen[bytes]":
     """Start the daemon detached from this process and its terminal."""
     log = open(paths.log, "ab")
     os.chmod(paths.log, 0o600)
-    subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-        [sys.executable, "-m", "src.mcp_shared.daemon", fp],
+    proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+        [sys.executable, "-m", "src.mcp_shared.daemon", fp, str(paths.base)],
         cwd=str(repo_root()),
         stdin=subprocess.DEVNULL,
         stdout=log,
@@ -82,6 +82,10 @@ def spawn_daemon(fp: str, paths: Paths) -> None:
         close_fds=True,
     )
     log.close()
+    # Reap it when it exits, so a daemon that idles out is not a zombie of this
+    # session for the session's whole life.
+    threading.Thread(target=proc.wait, name="mcp-daemon-reaper", daemon=True).start()
+    return proc
 
 
 def _daemon_lock_free(paths: Paths) -> bool:
@@ -98,7 +102,7 @@ def _daemon_lock_free(paths: Paths) -> bool:
 def connect_or_spawn(
     fp: str,
     paths: Paths,
-    spawn: Callable[[str, Paths], None] = spawn_daemon,
+    spawn: Callable[[str, Paths], Any] = spawn_daemon,
     wait_seconds: float = SPAWN_WAIT_SECONDS,
 ) -> socket.socket:
     """Connect to the daemon for ``fp``, starting it first when nobody holds it.
@@ -119,12 +123,19 @@ def connect_or_spawn(
             return sock
         if paths.socket.exists() and _daemon_lock_free(paths):
             paths.socket.unlink(missing_ok=True)
-        spawn(fp, paths)
+        proc = spawn(fp, paths)
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
             sock = _try_connect(str(paths.socket))
             if sock:
                 return sock
+            if proc is not None and proc.poll() is not None:
+                # It exited without ever binding: do not make the session wait out
+                # the clock for a socket that will not appear.
+                sock = _try_connect(str(paths.socket))
+                if sock:
+                    return sock
+                raise Unavailable(f"daemon exited with status {proc.returncode} before binding")
             time.sleep(0.1)
         raise Unavailable("daemon did not come up in time")
     finally:

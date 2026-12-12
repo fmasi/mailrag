@@ -458,7 +458,8 @@ Every Claude session normally starts its own `mailrag mcp`, each able to hold it
 - **Per session.** Only the default collection (`--collection`) differs between sessions on one daemon. It travels in the handshake and is held per connection.
 - **Lifecycle.** The daemon starts on demand, holds a lock for its whole life (a crash frees it, so there is no pid file to go stale), and exits after `MAILRAG_MCP_DAEMON_IDLE_S` seconds (default 300) with no session. Its log is `~/.mailrag/run/mcp-<fingerprint>.log`: names and counts only.
 - **Fallback.** If the daemon cannot be reached or refuses the handshake before it acknowledges, the forwarder runs the ordinary in-process server, so a session still works. `MAILRAG_MCP_SHARED=0` (the default) never uses the daemon.
-- **Failure.** If the daemon dies mid-session, every attached session sees the connection close, and its client reconnects to a fresh daemon. That is the cost of sharing; the in-process server only ever failed one session.
+- **Failure.** If the daemon dies mid-session, every attached session sees the connection close, and each session's MCP client has to reconnect (`/mcp` in Claude Code), which starts a fresh daemon. That is the cost of sharing; the in-process server only ever failed one session.
+- **Environment.** The daemon fixes its own `PATH` (adding the Homebrew directories, so `tesseract` is found) and `TMPDIR` (`~/.mailrag/run/tmp`) instead of inheriting the first session's. It loads the project `.env` only, never a parent directory's. Relative paths in settings resolve against the repo root. `MAILRAG_RUN_DIR` moves the run directory (keep it short: Unix socket paths are limited to about 100 bytes).
 - **Not yet.** The embedder is still loaded inside the daemon, so its residual ~0.6 GB stays until the daemon exits, and a long `grep_email` scan shares the GIL with other sessions. Both are tracked in the shared-server plan.
 
 ## Noise signals (`attachments build`)

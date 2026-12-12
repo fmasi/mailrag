@@ -83,16 +83,27 @@ def code_stamp(root: Optional[Path] = None) -> str:
 
 def relevant_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     source: Mapping[str, str] = os.environ if env is None else env
-    return {
+    picked = {
         k: v
         for k, v in sorted(source.items())
         if k not in ENV_IGNORED and (k.startswith(ENV_PREFIXES) or k in ENV_EXACT)
     }
+    # A setting can point at another variable (``RAG_LLM_API_KEY=env:NAME``), and
+    # the target decides where mail goes just as much, so it counts too.
+    for value in list(picked.values()):
+        if value.startswith("env:") and value[4:] in source:
+            picked[f"->{value[4:]}"] = source[value[4:]]
+    return picked
+
+
+def dotenv_path(root: Optional[Path] = None) -> Path:
+    """The one ``.env`` the daemon loads and the fingerprint hashes (never a parent's)."""
+    return (root or repo_root()) / ".env"
 
 
 def dotenv_hash(root: Optional[Path] = None) -> str:
     """Hash of the project ``.env`` bytes. The daemon loads that file itself."""
-    path = (root or repo_root()) / ".env"
+    path = dotenv_path(root)
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:

@@ -17,6 +17,7 @@ import fcntl
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -27,6 +28,8 @@ from src.mcp_shared.common import ACK, HANDSHAKE_MAX_BYTES, Paths, decode_handsh
 log = logging.getLogger("mailrag.mcp_daemon")
 
 DEFAULT_IDLE_SECONDS = 300.0
+HANDSHAKE_TIMEOUT_SECONDS = 10.0
+LOCK_RETRY_SECONDS = 5.0
 IDLE_ENV = "MAILRAG_MCP_DAEMON_IDLE_S"
 
 
@@ -100,16 +103,26 @@ class _LineWriter:
         return None
 
 
-async def serve_connection(stream: Any, build_server: Callable[[Optional[str]], Any]) -> None:
+async def serve_connection(
+    stream: Any,
+    build_server: Callable[[Optional[str]], Any],
+    closing: Optional[Callable[[], bool]] = None,
+) -> None:
     """Run one MCP session over ``stream`` after reading its handshake."""
     from mcp.server.stdio import stdio_server
 
     reader = _LineReader(stream)
     try:
-        line = await reader.read_line(HANDSHAKE_MAX_BYTES)
+        # A peer that connects and never speaks must not keep the daemon alive.
+        with anyio.fail_after(HANDSHAKE_TIMEOUT_SECONDS):
+            line = await reader.read_line(HANDSHAKE_MAX_BYTES)
         if line is None:
             return
+        if closing is not None and closing():
+            raise ValueError("daemon is shutting down")
         default_collection = decode_handshake(line)
+    except TimeoutError:
+        return
     except ValueError as exc:
         try:
             await stream.send(nack(str(exc)))
@@ -159,7 +172,7 @@ async def run_daemon(
         active += 1
         try:
             async with stream:
-                await serve_connection(stream, build_server)
+                await serve_connection(stream, build_server, closing=stop.is_set)
         except Exception as exc:
             # Names and types only: an exception message can carry mail text.
             log.warning("session ended with an error: %s", type(exc).__name__)
@@ -171,7 +184,7 @@ async def run_daemon(
         while True:
             await anyio.sleep(min(5.0, max(0.05, idle_seconds / 4)))
             if active == 0 and anyio.current_time() - last_idle >= idle_seconds:
-                stop.set()
+                stop.set()  # from here new handshakes are refused, so none is acked then killed
                 return
 
     try:
@@ -203,19 +216,49 @@ class _owner_only_umask:
         os.umask(self._old)
 
 
+def _prepare_environment(base: Path) -> None:
+    """Give the daemon a stable environment of its own, whichever session spawned it.
+
+    ``PATH`` and ``TMPDIR`` come from the spawning session and differ between
+    sessions (a GUI-minimal PATH hides tesseract, a sandbox TMPDIR is cleaned up
+    under the daemon), so neither can be part of the fingerprint without
+    splitting the pool. Fix them here instead.
+    """
+    standard = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    have = os.environ.get("PATH", "").split(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join([p for p in standard if p not in have] + have)
+    tmp = base / "tmp"
+    tmp.mkdir(mode=0o700, exist_ok=True)
+    os.environ["TMPDIR"] = str(tmp)
+
+
+def acquire_with_retry(path: Path, seconds: float = LOCK_RETRY_SECONDS) -> Optional[int]:
+    """The lock, waiting briefly: an older daemon may be closing and still holding it."""
+    deadline = time.monotonic() + seconds
+    while True:
+        fd = acquire_daemon_lock(path)
+        if fd is not None or time.monotonic() >= deadline:
+            return fd
+        time.sleep(0.1)
+
+
 def main(argv: Optional[list] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
-        print("usage: python -m src.mcp_shared.daemon <fingerprint>", file=sys.stderr)
+    if len(argv) != 2:
+        print("usage: python -m src.mcp_shared.daemon <fingerprint> <run-dir>", file=sys.stderr)
         return 2
     from dotenv import load_dotenv
 
-    load_dotenv()  # the forwarder does not go through src.cli, which is what loads .env
-    from src.mcp_shared.common import ensure_run_dir
+    from src.mcp_shared.common import dotenv_path, ensure_run_dir
 
-    paths = Paths(argv[0], ensure_run_dir())
+    # The forwarder does not go through src.cli, which is what loads .env. Load the
+    # same one file the fingerprint hashes, never a parent directory's.
+    load_dotenv(dotenv_path())
+    base = ensure_run_dir(Path(argv[1]))
+    paths = Paths(argv[0], base)
+    _prepare_environment(base)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    lock = acquire_daemon_lock(paths.daemon_lock)
+    lock = acquire_with_retry(paths.daemon_lock)
     if lock is None:
         return 0  # another daemon owns this fingerprint
     try:
