@@ -451,7 +451,7 @@ Config mirrors `./mailrag ask` and is resolved from flags/environment:
 
 ## Shared server (opt-in)
 
-Every Claude session normally starts its own `mailrag mcp`, each able to hold its own copy of the bge-m3 model. With `MAILRAG_MCP_SHARED=1` in the server's environment, `./mailrag mcp` starts a small stdlib-only forwarder instead (about 10 MB, no model). It attaches to one shared daemon per configuration and starts it if none is running. `.mcp.json` needs only that one variable added.
+Every Claude session normally starts its own `mailrag mcp`, each able to hold its own copy of the bge-m3 model. With `MAILRAG_MCP_SHARED=1` in the server's environment, `./mailrag mcp` starts a small stdlib-only forwarder instead (an estimated 10 MB, no model, not yet measured). It attaches to one shared daemon per configuration and starts it if none is running. `.mcp.json` needs only that one variable added.
 
 - **Transport.** A Unix socket under `~/.mailrag/run/` (directory `0700`, socket `0600`), so the file permissions are the authentication. There is no network port. One connection is one MCP session, framed like stdio.
 - **Which daemon.** The socket name is a fingerprint of the checkout, the interpreter, the source files, `.env` and every `MAILRAG_*`, `RAG_*`, `QDRANT_*`, `HF_*`, `TRANSFORMERS_*`, `PYTORCH_*`, `TOKENIZERS_*`, `NVIDIA_*` and `OPENAI_*` setting. Sessions that differ in any of them get different daemons, so one session's LLM endpoint, Qdrant or corpus root is never used for another's mail. A code change gives a new daemon and the old one drains and exits.
@@ -460,7 +460,8 @@ Every Claude session normally starts its own `mailrag mcp`, each able to hold it
 - **Fallback.** If the daemon cannot be reached or refuses the handshake before it acknowledges, the forwarder runs the ordinary in-process server, so a session still works. `MAILRAG_MCP_SHARED=0` (the default) never uses the daemon.
 - **Failure.** If the daemon dies mid-session, every attached session sees the connection close, and each session's MCP client has to reconnect (`/mcp` in Claude Code), which starts a fresh daemon. That is the cost of sharing; the in-process server only ever failed one session.
 - **Environment.** The daemon fixes its own `PATH` (adding the Homebrew directories, so `tesseract` is found) and `TMPDIR` (`~/.mailrag/run/tmp`) instead of inheriting the first session's. It loads the project `.env` only, never a parent directory's. Relative paths in settings resolve against the repo root. `MAILRAG_RUN_DIR` moves the run directory (keep it short: Unix socket paths are limited to about 100 bytes).
-- **Not yet.** The embedder is still loaded inside the daemon, so its residual ~0.6 GB stays until the daemon exits, and a long `grep_email` scan shares the GIL with other sessions. Both are tracked in the shared-server plan.
+- **Usage log.** Sessions append to one `mcp_usage.jsonl`. Each record is one short line written with a single append, which POSIX keeps whole across processes, so records do not interleave.
+- **Not yet.** The embedder is still loaded inside the daemon, so its residual memory (about 0.6 GB in the single-process measurement) stays until the daemon exits, and a long `grep_email` scan shares the GIL with other sessions. Both are tracked in the shared-server plan.
 
 ## Noise signals (`attachments build`)
 

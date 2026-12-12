@@ -476,6 +476,24 @@ class TestFingerprintFollowsEnvReferences(unittest.TestCase):
         self.assertNotEqual(a, b)
 
 
+class TestDaemonLogging(unittest.TestCase):
+    def test_main_does_not_configure_the_root_logger(self):
+        import logging
+
+        base = _short_dir()
+        self.addCleanup(shutil.rmtree, base, True)
+        root_handlers = list(logging.getLogger().handlers)
+        with (
+            mock.patch.object(daemon, "acquire_with_retry", return_value=None),
+            mock.patch.dict("os.environ", {}),
+        ):
+            daemon.main(["fp", str(base)])
+        self.assertEqual(logging.getLogger().handlers, root_handlers)
+        self.assertFalse(daemon.log.propagate)
+        self.addCleanup(setattr, daemon.log, "propagate", True)
+        self.addCleanup(daemon.log.handlers.clear)
+
+
 class TestDaemonEnvironment(unittest.TestCase):
     def test_path_and_tmpdir_are_fixed_by_the_daemon_not_the_spawning_session(self):
         base = _short_dir()
@@ -503,12 +521,19 @@ class TestEnvironmentIsInTheFingerprint(unittest.TestCase):
         pattern = re.compile(
             r"""(?:os\.environ\.get|os\.getenv|environ\.get|os\.environ\[)\(?\s*["']([A-Za-z0-9_]+)["']"""
         )
+        # src/config/settings.py reads through helpers that take the name as an argument,
+        # so match their call sites too.
+        helper = re.compile(r"""\b_env_(?:str|int|float|bool|bound)\(\s*["']([A-Za-z0-9_]+)["']""")
         uncovered = {}
+        seen = 0
         for path in sorted((common.repo_root() / "src").rglob("*.py")):
-            for name in pattern.findall(path.read_text()):
+            text = path.read_text()
+            for name in pattern.findall(text) + helper.findall(text):
+                seen += 1
                 covered = name.startswith(common.ENV_PREFIXES) or name in common.ENV_EXACT
                 if not covered and name not in self.NOT_ON_THE_MCP_PATH:
                     uncovered.setdefault(name, set()).add(str(path.relative_to(common.repo_root())))
+        self.assertGreater(seen, 20, "the scan found almost nothing: the patterns are stale")
         self.assertEqual(
             uncovered,
             {},

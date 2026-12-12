@@ -257,7 +257,13 @@ def main(argv: Optional[list] = None) -> int:
     base = ensure_run_dir(Path(argv[1]))
     paths = Paths(argv[0], base)
     _prepare_environment(base)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    # Only this module's logger is configured. The root logger stays as it was, so
+    # no other module's INFO output lands in the persistent daemon log.
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
     lock = acquire_with_retry(paths.daemon_lock)
     if lock is None:
         return 0  # another daemon owns this fingerprint
