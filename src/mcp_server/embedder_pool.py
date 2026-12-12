@@ -97,6 +97,12 @@ class SharedEmbedder:
                 self._ensure_watcher()
             try:
                 return self._model.encode(texts, batch_size=batch_size, max_length=max_length)
+            except Exception:
+                # A worker that died or timed out must not stay installed: drop it
+                # so the next call starts a fresh one instead of failing forever.
+                if getattr(self._model, "alive", True) is False:
+                    self._model = None
+                raise
             finally:
                 self._last_used = self._clock()
 
@@ -112,11 +118,16 @@ class SharedEmbedder:
 
     def release(self) -> None:
         with self._lock:
-            if self._model is None:
-                return
-            self._model = None
-        gc.collect()
-        _release_accelerator_cache()
+            model, self._model = self._model, None
+        if model is None:
+            return
+        close = getattr(model, "close", None)
+        if close is not None:
+            close()  # a worker process: ending it returns all of its memory
+        else:
+            del model
+            gc.collect()
+            _release_accelerator_cache()  # imports torch, so never for a worker
         log.info("embedder released")
 
     def _ensure_watcher(self) -> None:
@@ -146,6 +157,10 @@ class SharedEmbedder:
 
 
 def _default_loader() -> Any:
+    from src.mcp_shared.embed_worker import WorkerEmbedder, worker_enabled
+
+    if worker_enabled():
+        return WorkerEmbedder()
     from src.ingest.embedder import BgeM3Embedder
 
     return BgeM3Embedder()
