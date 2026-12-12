@@ -595,10 +595,21 @@ def grep_email(
 
     Raises ``ValueError`` on a blank pattern, an invalid regex, or a missing corpus.
     """
-    # Same precedence as every other tool. Without it, a server started with
-    # --collection work-rag grepped the whole shared .eml root, work and personal
-    # mail together, whenever the caller left `collection` out.
-    collection = collection or _SESSION_DEFAULT.get() or os.environ.get("MAILRAG_COLLECTION")
+    # Same resolution as every other tool (argument, --collection, env, the one
+    # configured corpus, the manifest). Without it a call that left `collection`
+    # out grepped the whole shared .eml root, work and personal mail together.
+    # With several corpora and no default it refuses, as search_email does. With
+    # no corpus configured at all it stays unscoped, so a bare MAILRAG_EML_ROOT
+    # setup keeps working.
+    if not collection:
+        try:
+            collection = resolve_collection(None)
+        except ValueError:
+            from src.mcp_server.scoping import collection_profiles
+
+            if len(collection_profiles()) > 1:
+                raise
+            collection = None
     kwargs: Dict[str, Any] = {"collection": collection, "max_matches": max_matches, "regex": regex}
     if max_files is not None:
         kwargs["max_files"] = max_files

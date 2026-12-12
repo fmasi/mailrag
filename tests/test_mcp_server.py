@@ -1044,6 +1044,34 @@ class TestSessionDefaultCollection(unittest.TestCase):
         self.assertEqual(grep.call_args_list[0].kwargs["collection"], "work-col")
         self.assertEqual(grep.call_args_list[1].kwargs["collection"], "other")
 
+    def test_grep_without_a_collection_uses_the_single_configured_corpus(self):
+        profiles = {"only-col": "/profiles/only.json"}
+        with (
+            mock.patch("src.mcp_server.scoping.collection_profiles", return_value=profiles),
+            mock.patch("src.mcp_server.server._grep_email", return_value={}) as grep,
+        ):
+            server.grep_email("needle")
+        self.assertEqual(grep.call_args.kwargs["collection"], "only-col")
+
+    def test_grep_refuses_when_several_corpora_and_no_default(self):
+        profiles = {"a": "/p/a.json", "b": "/p/b.json"}
+        with (
+            mock.patch("src.mcp_server.scoping.collection_profiles", return_value=profiles),
+            mock.patch("src.mcp_server.server._grep_email") as grep,
+        ):
+            with self.assertRaisesRegex(ValueError, "more than one corpus"):
+                server.grep_email("needle")
+        grep.assert_not_called()
+
+    def test_grep_with_no_corpus_at_all_stays_unscoped(self):
+        with (
+            mock.patch("src.mcp_server.scoping.collection_profiles", return_value={}),
+            mock.patch("src.mcp_server.server.latest_manifest_collection", return_value=None),
+            mock.patch("src.mcp_server.server._grep_email", return_value={}) as grep,
+        ):
+            server.grep_email("needle")
+        self.assertIsNone(grep.call_args.kwargs["collection"])
+
     def test_explicit_argument_beats_the_session_default(self):
         token = server._SESSION_DEFAULT.set("work-col")
         self.addCleanup(server._SESSION_DEFAULT.reset, token)

@@ -60,7 +60,7 @@ Discover the indexed corpora on the configured Qdrant instance.
 - **Returns:** a list of rows `{name: str, points_count: int | None, is_default: bool}`.
   `points_count` is `None` when Qdrant cannot cheaply report it. `is_default` marks
   the corpus the other tools use when no `collection` is passed. With several
-  corpora configured and no `$MAILRAG_COLLECTION`, there is no default (the other
+  corpora configured and no `--collection` or `$MAILRAG_COLLECTION`, there is no default (the other
   tools refuse to guess), and no row is flagged.
 - **Errors:** a clear `ValueError` (`cannot list collections from Qdrant at <url>: …`)
   if Qdrant is unreachable, rather than a crash.
@@ -413,7 +413,7 @@ precedence order:
 5. the **latest onboarding manifest** (`latest_manifest_collection`), only when no
    corpus profile is recorded at all.
 
-`grep_email` follows the same order, so a server started with `--collection` greps only that corpus unless the call names another.
+`grep_email` follows the same order, so a server started with `--collection` greps only that corpus unless the call names another. With several corpora and no default it refuses, like the other tools.
 
 With several corpora configured and none of the first three set, the tool
 refuses and names the options: answering from the wrong corpus would mix them
@@ -428,7 +428,7 @@ Config mirrors `./mailrag ask` and is resolved from flags/environment:
 
 | Setting | Resolution (highest precedence first) | Notes |
 |---------|---------------------------------------|-------|
-| Collection | `collection` arg → `$MAILRAG_COLLECTION` → latest onboarding manifest | Per-call `collection` overrides the env default. |
+| Collection | `collection` arg → `--collection` → `$MAILRAG_COLLECTION` → the single configured corpus → latest onboarding manifest | Per-call `collection` overrides the server default. `grep_email` follows the same order. |
 | Qdrant URL | `--qdrant-url` (CLI) → `$MAILRAG_QDRANT_URL` → `$QDRANT_URL` → `http://localhost:6333` | `MAILRAG_QDRANT_URL` lets a host server target `localhost` without inheriting a container-oriented `QDRANT_URL` from `.env` (the [issue #29](https://github.com/fmasi/mailrag/issues/29) gotcha). |
 | Attachment store | `$RAG_ATTACH_STORE` → `~/.mailrag/attachments`, **plus the collection name as a subdirectory** | One store per collection, physically separate. See [Attachment store isolation](#attachment-store-isolation). |
 | Embedder idle release | `$MAILRAG_MCP_EMBEDDER_IDLE_S` (default `600`, `0` = never) | One bge-m3 per server process, shared by every collection and mode, loaded on the first search and dropped after this many idle seconds (the next search reloads it, a few seconds). `get_thread` and the other lookups never load it. Measured 2026-12-12: 170 MB before the first search, ~2.1 GB with the model loaded, ~0.8 GB after release. |
