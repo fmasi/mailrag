@@ -448,6 +448,19 @@ Config mirrors `./mailrag ask` and is resolved from flags/environment:
 > `list_attachments`, `get_attachment`) do **not** depend on the LLM and keep
 > working when it is down.
 
+
+## Shared server (opt-in)
+
+Every Claude session normally starts its own `mailrag mcp`, each able to hold its own copy of the bge-m3 model. With `MAILRAG_MCP_SHARED=1` in the server's environment, `./mailrag mcp` starts a small stdlib-only forwarder instead (about 10 MB, no model). It attaches to one shared daemon per configuration and starts it if none is running. `.mcp.json` needs only that one variable added.
+
+- **Transport.** A Unix socket under `~/.mailrag/run/` (directory `0700`, socket `0600`), so the file permissions are the authentication. There is no network port. One connection is one MCP session, framed like stdio.
+- **Which daemon.** The socket name is a fingerprint of the checkout, the interpreter, the source files, `.env` and every `MAILRAG_*`, `RAG_*`, `QDRANT_*`, `HF_*`, `TRANSFORMERS_*`, `PYTORCH_*`, `TOKENIZERS_*`, `NVIDIA_*` and `OPENAI_*` setting. Sessions that differ in any of them get different daemons, so one session's LLM endpoint, Qdrant or corpus root is never used for another's mail. A code change gives a new daemon and the old one drains and exits.
+- **Per session.** Only the default collection (`--collection`) differs between sessions on one daemon. It travels in the handshake and is held per connection.
+- **Lifecycle.** The daemon starts on demand, holds a lock for its whole life (a crash frees it, so there is no pid file to go stale), and exits after `MAILRAG_MCP_DAEMON_IDLE_S` seconds (default 300) with no session. Its log is `~/.mailrag/run/mcp-<fingerprint>.log`: names and counts only.
+- **Fallback.** If the daemon cannot be reached or refuses the handshake before it acknowledges, the forwarder runs the ordinary in-process server, so a session still works. `MAILRAG_MCP_SHARED=0` (the default) never uses the daemon.
+- **Failure.** If the daemon dies mid-session, every attached session sees the connection close, and its client reconnects to a fresh daemon. That is the cost of sharing; the in-process server only ever failed one session.
+- **Not yet.** The embedder is still loaded inside the daemon, so its residual ~0.6 GB stays until the daemon exits, and a long `grep_email` scan shares the GIL with other sessions. Both are tracked in the shared-server plan.
+
 ## Noise signals (`attachments build`)
 
 `./mailrag attachments build` measures each blob after ingesting it and records

@@ -44,4 +44,10 @@ resolve_python() {
 
 PY="$(resolve_python)"
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+# Opt-in shared server: one daemon for every session, this process only forwards.
+# The forwarder falls back to the in-process server below if it cannot attach.
+if [[ "${MAILRAG_MCP_SHARED:-0}" == "1" && "${1:-}" == "mcp" ]]; then
+  shift
+  exec "$PY" -m src.mcp_shared.forwarder "$@"
+fi
 exec "$PY" -m src.cli "$@"
