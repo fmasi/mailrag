@@ -69,11 +69,13 @@ class SharedEmbedder:
         idle_seconds: Optional[float] = None,
         clock: Callable[[], float] = time.monotonic,
         start_watcher: bool = True,
+        poll_seconds: Optional[float] = None,
     ):
         self._loader = loader or _default_loader
         self._idle = resolve_idle_seconds() if idle_seconds is None else idle_seconds
         self._clock = clock
         self._start_watcher = start_watcher
+        self._poll = poll_seconds
         self._lock = threading.RLock()
         self._model: Any = None
         self._last_used = 0.0
@@ -130,11 +132,15 @@ class SharedEmbedder:
     def _watch(self) -> None:
         # Poll at a fraction of the window; exits once the model is gone, and the
         # next load starts a fresh watcher, so an idle process runs no thread.
-        interval = max(1.0, min(30.0, self._idle / 4))
+        interval = self._poll or max(1.0, min(30.0, self._idle / 4))
         while True:
             time.sleep(interval)
             with self._lock:
                 if self._model is None:
+                    # Forget this thread under the lock, so a load that lands
+                    # before it finishes dying starts a fresh watcher instead of
+                    # trusting a thread that is about to exit.
+                    self._watcher = None
                     return
             self.release_if_idle()
 

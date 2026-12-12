@@ -1,5 +1,6 @@
 """SharedEmbedder: lazy load, one model for many searchers, release when idle."""
 
+import time
 import unittest
 from unittest import mock
 
@@ -90,6 +91,21 @@ class TestSharedEmbedder(unittest.TestCase):
         self.assertFalse(emb.loaded)
         emb.encode(["a"])  # a later call retries the load
         self.assertTrue(emb.loaded)
+
+
+class TestWatcherThread(unittest.TestCase):
+    def test_background_watcher_releases_then_a_new_load_restarts_it(self):
+        loader = mock.Mock(side_effect=lambda: _Model())
+        emb = SharedEmbedder(loader=loader, idle_seconds=0.05, poll_seconds=0.02)
+        self.addCleanup(emb.release)
+        for round_ in range(2):
+            emb.encode(["a"])
+            self.assertTrue(emb.loaded)
+            deadline = time.monotonic() + 3
+            while emb.loaded and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(emb.loaded, f"not released in round {round_}")
+        self.assertEqual(loader.call_count, 2)
 
 
 class TestIdleSetting(unittest.TestCase):
