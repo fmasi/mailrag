@@ -91,6 +91,7 @@ class WorkerEmbedder:
     name: str = "BAAI/bge-m3"
     dim: int = 1024
     produces_sparse: bool = True
+    is_worker = True  # the pool ends it with close() and skips the in-process torch cleanup
 
     def __init__(
         self,
@@ -126,6 +127,10 @@ class WorkerEmbedder:
         return self._proc is not None and self._proc.poll() is None
 
     def _read_line(self, timeout: float) -> str:
+        # The timeout covers the wait for the first byte of a reply, which is where a
+        # stuck worker shows up. It relies on one reply line per request and nothing
+        # unsolicited after "ready", so no second line sits buffered where select()
+        # cannot see it.
         proc = self._proc
         if proc is None or proc.stdout is None:
             raise WorkerError("embedding worker is not running")
@@ -157,11 +162,16 @@ class WorkerEmbedder:
                 )
                 proc.stdin.flush()
                 reply = json.loads(self._read_line(self._request_timeout))
-            except (OSError, ValueError) as exc:
-                self.close()
-                raise WorkerError(f"embedding worker failed ({type(exc).__name__})") from exc
             except WorkerError:
                 self.close()  # a timed-out worker may still be computing: do not reuse it
+                raise
+            except BaseException as exc:
+                # Anything else after the request went out (an interrupt included)
+                # leaves a reply unread, so the next call would get this one's
+                # vectors. Never reuse the worker.
+                self.close()
+                if isinstance(exc, (OSError, ValueError)):
+                    raise WorkerError(f"embedding worker failed ({type(exc).__name__})") from exc
                 raise
         if "error" in reply:
             raise WorkerError(f"embedding worker raised {reply['error']}")
@@ -181,6 +191,11 @@ class WorkerEmbedder:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=2)
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except OSError:
+            pass
 
 
 def worker_enabled() -> bool:

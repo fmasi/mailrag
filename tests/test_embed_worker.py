@@ -87,6 +87,14 @@ class TestWorkerEmbedder(unittest.TestCase):
         with self.assertRaises(WorkerError):
             w.encode(["again"])
 
+    def test_an_interrupt_mid_request_never_leaves_a_reusable_worker(self):
+        w = _worker()
+        self.addCleanup(w.close)
+        with mock.patch.object(w, "_read_line", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                w.encode(["a"])
+        self.assertFalse(w.alive)
+
     def test_a_hung_worker_times_out_and_is_killed(self):
         w = _worker(request_timeout=0.5)
         with self.assertRaises(WorkerError):
@@ -94,16 +102,25 @@ class TestWorkerEmbedder(unittest.TestCase):
         self.assertFalse(w.alive)
 
     def test_a_worker_that_never_becomes_ready_is_cleaned_up(self):
-        with self.assertRaises(WorkerError):
-            WorkerEmbedder(
-                command=[sys.executable, "-c", "import time; time.sleep(60)"], ready_timeout=0.5
-            )
+        procs = []
+        real_popen = embed_worker.subprocess.Popen
+
+        def spy(*a, **kw):
+            procs.append(real_popen(*a, **kw))
+            return procs[-1]
+
+        with mock.patch.object(embed_worker.subprocess, "Popen", side_effect=spy):
+            with self.assertRaises(WorkerError):
+                WorkerEmbedder(
+                    command=[sys.executable, "-c", "import time; time.sleep(60)"], ready_timeout=0.5
+                )
+        self.assertIsNotNone(procs[0].poll(), "the stuck child was left running")
 
     def test_close_ends_the_process(self):
         w = _worker()
         proc = w._proc
         w.close()
-        self.assertIsNotNone(proc.poll())
+        self.assertEqual(proc.returncode, 0, "the worker must exit cleanly on EOF, not be killed")
         w.close()  # idempotent
 
 
