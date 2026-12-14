@@ -241,3 +241,9 @@ class TestReviewFindings(unittest.TestCase):
     def test_a_cut_never_leaves_half_a_removal_marker(self):
         out = block("A" * 20 + "<<END-UNTRUSTED-MAIL" + "B" * 50, N, max_chars=30)
         self.assertNotRegex(out, r"\[fence-loo(?!kalike removed\])")
+
+    def test_a_cut_inside_the_first_characters_of_a_marker_is_backed_off(self):
+        for keep in range(18, 30):
+            out = block("A" * 20 + "<<END-UNTRUSTED-MAIL" + "B" * 50, N, max_chars=keep)
+            inner = out.split("\n", 1)[1].rsplit("\n", 1)[0]
+            self.assertNotRegex(inner, r"\[(f|fe|fen|fenc|fence)?(-[a-z ]*)?(?=\n)", keep)

@@ -395,6 +395,24 @@ when the file is a scan or an image. Raw bytes are **never** returned over MCP.
 }
 ```
 
+## Untrusted content
+
+Everything these tools return from a message (subject, sender, recipients, dates, bodies, snippets, matched lines, attachment names and text, and the `answer` of `answer_question`) was written by whoever sent the mail. The server labels it so an agent can tell it from the server's own words:
+
+```
+<<UNTRUSTED-MAIL id=3f9a1c07b2e4 kind=body>>
+...text from the message...
+<<END-UNTRUSTED-MAIL id=3f9a1c07b2e4>>
+```
+
+The `id` is random per call, so a message cannot guess the closing marker. Anything in the text that looks like a fence is removed, and invisible characters (zero-width, bidi overrides, control characters, the Unicode tag block) are stripped. Each result carries an `_untrusted` key naming the fenced fields, the id and the number of characters stripped. Ids (`thread_id`, `message_ids`, `sha256`), counts and scan statistics are left as they are, because you pass them back to other tools. The server's `instructions` tell the client the same thing once per session.
+
+Only the MCP tool layer does this. The CLI and the Python functions return plain text.
+
+This is a label, not a shield. It helps a model keep data apart from instructions and gives tests an invariant to check. It does not stop a persuasive message that never touches the markers, and a weak model may ignore it. If your agent can send mail, run commands or fetch URLs, keep those behind permission prompts in any session that reads mail, and do not auto-approve them. Mailrag does not claim to prevent prompt injection.
+
+Not covered yet: size limits on `get_thread`, `search_email(full=True)` and `get_attachment` (issue #249, later step), and the prompts mailrag sends to its own LLM.
+
 ## Collection discovery & selection
 
 The server is multi-collection. The typical agent flow is:

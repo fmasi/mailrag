@@ -102,9 +102,9 @@ def _cut(clean: str, max_chars: int) -> str:
     if len(clean) <= max_chars:
         return clean
     cut = max_chars
-    start = clean.rfind("[fence", 0, cut)
-    if start >= 0 and clean.find("]", start, cut) < 0:
-        cut = start
+    start = clean.rfind("[", max(0, cut - len(_MARKER)), cut)
+    if start >= 0 and _MARKER.startswith(clean[start:cut]) and len(clean) - start >= len(_MARKER):
+        cut = start  # the cut would land inside a removal marker: keep none of it
     return clean[:cut]
 
 
@@ -167,7 +167,7 @@ def _apply(rule: Rule, value: Any, nonce: str, stats: Dict[str, Any]) -> Any:
         value = value.decode("utf-8", "replace")
     elif not isinstance(value, str):
         value = str(value)  # a dict or object under a text rule: fail closed, fence its text
-    stats["stripped"] += sanitize(value)[1]
+    stats["stripped"] += sanitize(value[: rule.max_chars + 256] if rule.max_chars > 0 else value)[1]
     stats["wrapped"] = True
     wrap = block if rule.multiline else field
     return wrap(value, nonce, kind=rule.kind, max_chars=rule.max_chars)

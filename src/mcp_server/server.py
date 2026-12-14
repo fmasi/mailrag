@@ -59,6 +59,7 @@ from src.mcp_server.grep import grep_email as _grep_email
 from src.mcp_server.limits import GREP_SLOTS, LLM_SLOTS, OCR_SLOTS, hold, limited
 from src.onboard import latest_manifest_collection
 from src.query.hybrid import build_hybrid_searcher
+from src.untrusted import SERVER_INSTRUCTIONS, Rule, seal
 
 log = logging.getLogger(__name__)
 
@@ -1022,6 +1023,57 @@ def get_attachment(
             store.close()
 
 
+# Which result keys carry text taken from a message, per tool. ``seal`` fences exactly
+# these on the wire (ids, hashes, counts and scan statistics stay verbatim: ids must
+# round-trip as keys). A tool missing here fails ``test_every_tool_has_a_spec``.
+_BODY = 200_000
+_META = {
+    "subject": Rule("subject"),
+    "from": Rule("from"),
+    "to": Rule("to", 600),
+    "date": Rule("date", 100),
+    "last_date": Rule("date", 100),
+    "attachment_names": Rule("filename"),
+}
+TOOL_SPECS: Dict[str, Dict[str, Any]] = {
+    "list_collections": {},
+    "search_email": {
+        **_META,
+        "snippet": Rule("snippet", 8000, multiline=True),
+        "text": Rule("body", _BODY, multiline=True),
+    },
+    "get_thread": {**_META, "text": Rule("body", _BODY, multiline=True)},
+    "grep_email": {"matches": {**_META, "matches": Rule("match", 400)}},
+    "answer_question": {
+        "answer": Rule("answer", 20_000, multiline=True),
+        "sources": {"subject": Rule("subject")},
+    },
+    "list_attachments": {"filename": Rule("filename"), "mime": Rule("mime", 100)},
+    "get_attachment": {
+        "filename": Rule("filename"),
+        "mime": Rule("mime", 100),
+        "text": Rule("attachment", _BODY, multiline=True),
+    },
+}
+
+
+def _sealed(tool: str) -> Callable:
+    """Decorator for the MCP tool layer only: fence the mail-derived parts of the result.
+
+    The pure functions (``search_email`` and the rest) stay unfenced because the CLI
+    and the tests call them directly; the agent only ever sees the wrapped tools.
+    """
+
+    def decorate(fn: Callable) -> Callable:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            return seal(fn(*args, **kwargs), TOOL_SPECS[tool])
+
+        return wrapper
+
+    return decorate
+
+
 def build_server(default_collection: Optional[str] = None):
     """Construct the ``MCPServer`` with the mailrag tools registered.
 
@@ -1041,12 +1093,13 @@ def build_server(default_collection: Optional[str] = None):
     """
     from mcp.server import MCPServer
 
-    server = MCPServer(SERVER_NAME)
+    server = MCPServer(SERVER_NAME, instructions=SERVER_INSTRUCTIONS)
     scoped = _session_scoped(default_collection)
 
     @server.tool(name="list_collections")
     @scoped
     @usage.instrument("list_collections")
+    @_sealed("list_collections")
     def _tool_list_collections() -> List[Dict[str, Any]]:
         """Discover the indexed email corpora available on the Qdrant instance.
 
@@ -1060,6 +1113,7 @@ def build_server(default_collection: Optional[str] = None):
     @server.tool(name="search_email")
     @scoped
     @usage.instrument("search_email")
+    @_sealed("search_email")
     def _tool_search_email(
         query: str,
         collection: Optional[str] = None,
@@ -1094,6 +1148,7 @@ def build_server(default_collection: Optional[str] = None):
     @server.tool(name="get_thread")
     @scoped
     @usage.instrument("get_thread")
+    @_sealed("get_thread")
     def _tool_get_thread(
         thread_id: str,
         collection: Optional[str] = None,
@@ -1111,6 +1166,7 @@ def build_server(default_collection: Optional[str] = None):
     @server.tool(name="grep_email")
     @scoped
     @usage.instrument("grep_email")
+    @_sealed("grep_email")
     def _tool_grep_email(
         pattern: str,
         collection: Optional[str] = None,
@@ -1169,6 +1225,7 @@ def build_server(default_collection: Optional[str] = None):
     @server.tool(name="answer_question")
     @scoped
     @usage.instrument("answer_question")
+    @_sealed("answer_question")
     def _tool_answer_question(
         query: str,
         collection: Optional[str] = None,
@@ -1186,6 +1243,7 @@ def build_server(default_collection: Optional[str] = None):
     @server.tool(name="list_attachments")
     @scoped
     @usage.instrument("list_attachments")
+    @_sealed("list_attachments")
     def _tool_list_attachments(
         thread_id: Optional[str] = None,
         message_id: Optional[str] = None,
@@ -1243,6 +1301,7 @@ def build_server(default_collection: Optional[str] = None):
     @server.tool(name="get_attachment")
     @scoped
     @usage.instrument("get_attachment")
+    @_sealed("get_attachment")
     def _tool_get_attachment(
         sha256: str, ocr: Optional[str] = None, collection: Optional[str] = None
     ) -> Dict[str, Any]:

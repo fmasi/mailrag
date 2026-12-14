@@ -1195,7 +1195,7 @@ class TestServerRegistration(unittest.TestCase):
             mock.patch("src.llm.client.healthcheck", return_value=None),
         ):
             result = asyncio.run(srv.call_tool("answer_question", {"query": "when?", "k": 1}))
-        self.assertEqual(result.structured_content["result"]["answer"], "A")
+        self.assertIn("\nA\n", result.structured_content["result"]["answer"])  # fenced on the wire
         self.assertFalse(result.is_error)
 
     def test_call_tool_dispatches_into_list_attachments(self):
@@ -1225,7 +1225,7 @@ class TestServerRegistration(unittest.TestCase):
             result = asyncio.run(
                 srv.call_tool("get_attachment", {"sha256": "abc", "collection": "c1"})
             )
-        self.assertEqual(result.structured_content["result"]["text"], "body")
+        self.assertIn("\nbody\n", result.structured_content["result"]["text"])
         self.assertFalse(result.is_error)
 
     def test_call_tool_dispatches_into_grep_email(self):
@@ -1237,7 +1237,7 @@ class TestServerRegistration(unittest.TestCase):
         with mock.patch("src.mcp_server.server._grep_email", return_value=rows) as grep:
             result = asyncio.run(srv.call_tool("grep_email", {"pattern": "invoice"}))
         payload = result.structured_content["result"]
-        self.assertEqual(payload["matches"][0]["subject"], "hit")
+        self.assertIn(">>hit<<", payload["matches"][0]["subject"])
         self.assertTrue(payload["complete"])
         self.assertFalse(result.is_error)
         # The pattern reaches the grep layer rather than being dropped or reused
@@ -1254,7 +1254,7 @@ class TestServerRegistration(unittest.TestCase):
         self.assertEqual(row["thread_id"], "t1")
         # get_thread is the FULL-body companion to the bounded search_email, so
         # the whole text must come back, not a snippet.
-        self.assertEqual(row["text"], "thread one body")
+        self.assertIn("\nthread one body\n", row["text"])
 
     def test_invalid_argument_round_trips_as_a_protocol_error(self):
         """A rejected argument must reach the client as ``is_error``, not a crash.
