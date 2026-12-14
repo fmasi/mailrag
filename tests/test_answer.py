@@ -14,7 +14,7 @@ class TestAnswerFromThreads(unittest.TestCase):
         self.assertEqual(answer_from_threads("q", []), "No relevant threads retrieved.")
 
     def test_uses_top_k_and_calls_llm(self):
-        ctxs = [_Ctx("A"), _Ctx("B"), _Ctx("C"), _Ctx("D")]
+        ctxs = [_Ctx("THREAD_A"), _Ctx("THREAD_B"), _Ctx("THREAD_C"), _Ctx("THREAD_D")]
         with (
             mock.patch("src.llm.answer.make_client", return_value="CLIENT"),
             mock.patch("src.llm.answer.default_model", return_value="M"),
@@ -23,9 +23,9 @@ class TestAnswerFromThreads(unittest.TestCase):
             out = answer_from_threads("q?", ctxs, k=2)
         self.assertEqual(out, "ANSWER")
         prompt = chat.call_args.args[2]
-        self.assertIn("A", prompt)
-        self.assertIn("B", prompt)
-        self.assertNotIn("C", prompt)  # truncated to k=2
+        self.assertIn("THREAD_A", prompt)
+        self.assertIn("THREAD_B", prompt)
+        self.assertNotIn("THREAD_C", prompt)  # truncated to k=2
 
 
 if __name__ == "__main__":

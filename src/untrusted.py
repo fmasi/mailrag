@@ -18,6 +18,7 @@ prompt builders all import it.
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import unicodedata
@@ -47,6 +48,16 @@ _INVISIBLE = re.compile(
 # spacing, dashes, dots, joiners, combining marks and full-width forms cannot split it.
 _WORD = "untrustedmail"
 _MARKER = "[fence-lookalike removed]"
+
+
+def fence_enabled() -> bool:
+    """``MAILRAG_FENCE=off`` switches the whole fence off: the MCP wire fence, the fenced
+    answer prompt and image stripping (benchmarks only).
+
+    On by default. Anything other than an explicit ``off``/``0``/``false``/``no`` keeps it on,
+    so a typo can never silently disable it.
+    """
+    return os.environ.get("MAILRAG_FENCE", "on").strip().lower() not in {"off", "0", "false", "no"}
 
 
 def new_nonce() -> str:
