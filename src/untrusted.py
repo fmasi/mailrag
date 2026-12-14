@@ -43,9 +43,10 @@ _INVISIBLE = re.compile(
     "]"
 )
 
-# Both fence words, tolerant of case, spacing and full-width letters. Matched on a
-# per-character NFKC form of the text, then removed from the original.
-_LOOKALIKE = re.compile(r"<<\s*/?\s*(?:end[-_\s]*)?untrusted[-_\s]*mail", re.IGNORECASE)
+# The fence word as a bare letter skeleton. Matching on letters only means case,
+# spacing, dashes, dots, joiners, combining marks and full-width forms cannot split it.
+_WORD = "untrustedmail"
+_MARKER = "[fence-lookalike removed]"
 
 
 def new_nonce() -> str:
@@ -62,38 +63,61 @@ def sanitize(text: Optional[str]) -> Tuple[str, int]:
 
 
 def _neutralise(text: str, nonce: str) -> str:
-    """Replace anything that could pass for a fence, or the live nonce itself."""
+    """Replace anything that could pass for a fence, or the live nonce itself.
+
+    Linear time: one pass builds the letter skeleton (NFKC + casefold, letters only)
+    with a map back to the original positions, then ``str.find`` locates the word.
+    """
     if nonce and nonce in text:
         text = text.replace(nonce, "[id]")
-    folded: List[str] = []
+    skeleton: List[str] = []
     origin: List[int] = []
     for i, ch in enumerate(text):
-        norm = unicodedata.normalize("NFKC", ch)
-        folded.append(norm)
-        origin.extend([i] * len(norm))
-    flat = "".join(folded)
-    spans = [(m.start(), m.end()) for m in _LOOKALIKE.finditer(flat)]
-    if not spans:
+        for c in unicodedata.normalize("NFKC", ch).casefold():
+            if "a" <= c <= "z":
+                skeleton.append(c)
+                origin.append(i)
+    flat = "".join(skeleton)
+    pos = flat.find(_WORD)
+    if pos < 0:
         return text
     out: List[str] = []
     cursor = 0
-    for start, end in spans:
-        a, b = origin[start], origin[end - 1] + 1
-        if a < cursor:
-            continue
-        out.append(text[cursor:a])
-        out.append("[fence-lookalike removed]")
-        cursor = b
+    while pos >= 0:
+        a, b = origin[pos], origin[pos + len(_WORD) - 1] + 1
+        # also swallow the "<<", "/" and "end" that make it look like a marker
+        while a > cursor and text[a - 1] in "<\u00ab\u2039\uff1c/ \t":
+            a -= 1
+        if a >= cursor:
+            out.append(text[cursor:a])
+            out.append(_MARKER)
+            cursor = b
+        pos = flat.find(_WORD, pos + len(_WORD))
     out.append(text[cursor:])
     return "".join(out)
 
 
+def _cut(clean: str, max_chars: int) -> str:
+    """Truncate to ``max_chars`` without leaving half of a removal marker."""
+    if len(clean) <= max_chars:
+        return clean
+    cut = max_chars
+    start = clean.rfind("[fence", 0, cut)
+    if start >= 0 and clean.find("]", start, cut) < 0:
+        cut = start
+    return clean[:cut]
+
+
 def _prepare(text: Optional[str], nonce: str, max_chars: int) -> Tuple[str, int]:
     clean, removed = sanitize(text)
+    total = len(clean)
+    if max_chars > 0:
+        # bound the work first: a megabyte of hostile text must not cost a megabyte of folding
+        clean = clean[: max_chars + 256]
     clean = _neutralise(clean, nonce)
-    if max_chars > 0 and len(clean) > max_chars:
-        extra = len(clean) - max_chars
-        clean = clean[:max_chars] + f"\n[truncated: {extra} more characters]"
+    if max_chars > 0 and (len(clean) > max_chars or total > len(clean)):
+        kept = _cut(clean, max_chars)
+        clean = kept + f"\n[truncated: {max(total - len(kept), 0)} more characters]"
     return clean, removed
 
 
@@ -130,14 +154,21 @@ class Rule:
 Spec = Mapping[str, Union[Rule, "Spec"]]  # type: ignore[misc]
 
 
+_DEFAULT = Rule("text")
+
+
 def _apply(rule: Rule, value: Any, nonce: str, stats: Dict[str, Any]) -> Any:
-    if value is None or value == "" or value == []:
+    """Fence ``value`` under ``rule``. Anything that is not plainly numeric is fenced as text."""
+    if value is None or value == "" or value == [] or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, (list, tuple)):
         return [_apply(rule, v, nonce, stats) for v in value]
-    if not isinstance(value, str):
-        return value
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    elif not isinstance(value, str):
+        value = str(value)  # a dict or object under a text rule: fail closed, fence its text
     stats["stripped"] += sanitize(value)[1]
+    stats["wrapped"] = True
     wrap = block if rule.multiline else field
     return wrap(value, nonce, kind=rule.kind, max_chars=rule.max_chars)
 
@@ -150,14 +181,21 @@ def _seal_dict(
             continue
         here = f"{path}{key}"
         if isinstance(rule, Rule):
+            stats["wrapped"] = False
             row[key] = _apply(rule, row[key], nonce, stats)
-            stats["fields"].add(here)
+            if stats["wrapped"]:
+                stats["fields"].add(here)
         else:
-            value = row[key]
-            items = value if isinstance(value, list) else [value]
-            for item in items:
-                if isinstance(item, dict):
-                    _seal_dict(item, rule, nonce, stats, here + ".")
+            row[key] = _seal_nested(row[key], rule, nonce, stats, here + ".")
+
+
+def _seal_nested(value: Any, spec: Spec, nonce: str, stats: Dict[str, Any], path: str) -> Any:
+    if isinstance(value, dict):
+        _seal_dict(value, spec, nonce, stats, path)
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_seal_nested(v, spec, nonce, stats, path) for v in value]
+    return _apply(_DEFAULT, value, nonce, stats)  # raw text where rows were expected
 
 
 def seal(result: Any, spec: Spec, nonce: Optional[str] = None) -> Any:
@@ -166,21 +204,32 @@ def seal(result: Any, spec: Spec, nonce: Optional[str] = None) -> Any:
     ``result`` is a dict or a list of dicts. Keys not named in ``spec`` (ids, hashes,
     counts, scan statistics) are left verbatim. Each dict gains
     ``_untrusted: {id, fields, stripped_chars}``. A list result gets one id for the
-    whole call.
+    whole call. Fails closed: text where a row was expected, bytes, or a dict under a
+    text rule is fenced rather than passed through. A row already sealed is left alone.
     """
     nonce = nonce or new_nonce()
-    rows = result if isinstance(result, list) else [result]
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        stats: Dict[str, Any] = {"stripped": 0, "fields": set()}
-        _seal_dict(row, spec, nonce, stats, "")
-        row["_untrusted"] = {
-            "id": nonce,
-            "fields": sorted(stats["fields"]),
-            "stripped_chars": stats["stripped"],
-        }
+    if isinstance(result, list):
+        for i, row in enumerate(result):
+            if isinstance(row, dict):
+                _seal_row(row, spec, nonce)
+            else:
+                result[i] = _apply(_DEFAULT, row, nonce, {"stripped": 0})
+        return result
+    if isinstance(result, dict):
+        _seal_row(result, spec, nonce)
     return result
+
+
+def _seal_row(row: Dict[str, Any], spec: Spec, nonce: str) -> None:
+    if "_untrusted" in row:
+        return
+    stats: Dict[str, Any] = {"stripped": 0, "fields": set(), "wrapped": False}
+    _seal_dict(row, spec, nonce, stats, "")
+    row["_untrusted"] = {
+        "id": nonce,
+        "fields": sorted(stats["fields"]),
+        "stripped_chars": stats["stripped"],
+    }
 
 
 SERVER_INSTRUCTIONS = (
