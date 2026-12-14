@@ -71,6 +71,19 @@ class TestWireFence(unittest.TestCase):
         for key in ("subject", "snippet", "from", "to", "date", "attachment_names"):
             self.assertIn(key, row["_untrusted"]["fields"])
 
+    def test_fence_off_returns_plain_results(self):
+        with mock.patch.dict("os.environ", {"MAILRAG_FENCE": "off"}):
+            res = self._call("search_email", {"query": "x"})
+        row = res.structured_content["result"][0]
+        self.assertNotIn("_untrusted", row)
+        self.assertNotIn("UNTRUSTED-MAIL", str(res.structured_content))
+
+    def test_fence_stays_on_for_anything_but_an_explicit_off(self):
+        for value in ("", "on", "of", "offf", "true", "1"):
+            with mock.patch.dict("os.environ", {"MAILRAG_FENCE": value}):
+                res = self._call("search_email", {"query": "x"})
+            self.assertIn("_untrusted", res.structured_content["result"][0], value)
+
     def test_full_text_and_get_thread_are_fenced_and_ids_differ_per_call(self):
         a = self._call("get_thread", {"thread_id": "t1"})
         b = self._call("get_thread", {"thread_id": "t1"})

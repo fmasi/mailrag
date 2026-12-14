@@ -59,7 +59,7 @@ from src.mcp_server.grep import grep_email as _grep_email
 from src.mcp_server.limits import GREP_SLOTS, LLM_SLOTS, OCR_SLOTS, hold, limited
 from src.onboard import latest_manifest_collection
 from src.query.hybrid import build_hybrid_searcher
-from src.untrusted import SERVER_INSTRUCTIONS, Rule, seal
+from src.untrusted import SERVER_INSTRUCTIONS, Rule, fence_enabled, seal
 
 log = logging.getLogger(__name__)
 
@@ -1080,7 +1080,10 @@ def _sealed(tool: str) -> Callable:
     def decorate(fn: Callable) -> Callable:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            return seal(fn(*args, **kwargs), TOOL_SPECS[tool], verbatim=_VERBATIM)
+            result = fn(*args, **kwargs)
+            if not fence_enabled():  # operator opt-out (MAILRAG_FENCE=off), benchmarks only
+                return result
+            return seal(result, TOOL_SPECS[tool], verbatim=_VERBATIM)
 
         return wrapper
 
@@ -1106,7 +1109,7 @@ def build_server(default_collection: Optional[str] = None):
     """
     from mcp.server import MCPServer
 
-    server = MCPServer(SERVER_NAME, instructions=SERVER_INSTRUCTIONS)
+    server = MCPServer(SERVER_NAME, instructions=SERVER_INSTRUCTIONS if fence_enabled() else None)
     scoped = _session_scoped(default_collection)
 
     @server.tool(name="list_collections")

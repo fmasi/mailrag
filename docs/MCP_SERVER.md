@@ -411,6 +411,8 @@ Only the MCP tool layer does this. The CLI and the Python functions return plain
 
 This is a label, not a shield. It helps a model keep data apart from instructions and gives tests an invariant to check. It does not stop a persuasive message that never touches the markers, and a weak model may ignore it. If your agent can send mail, run commands or fetch URLs, keep those behind permission prompts in any session that reads mail, and do not auto-approve them. Mailrag does not claim to prevent prompt injection.
 
+**Cost and the benchmark switch.** The markers are a fixed cost per fenced field (about 65 characters) plus about 100 for the `_untrusted` key, so roughly 530 characters (~130 tokens) per result row, whatever the row's size. On synthetic rows (measured 2026-12-14, `chars/4` as the token estimate): `search_email` k=10 with 300-character snippets +5.3k characters (+96%, ~+1.3k tokens); with full 6k bodies +8%; `get_thread` +2%; `grep_email` with 50 matches +20.7k characters (+140%, ~+5.2k tokens). The fence runs after retrieval, so it cannot change which mail is found or the ranking, and the added time is microseconds. It does add to what the agent reads. For retrieval and speed benchmarks, set `MAILRAG_FENCE=off` on the server to return plain results with no `_untrusted` key and no `instructions`. It is on unless the value is explicitly `off`, `0`, `false` or `no`, and it is for benchmark runs on synthetic or public mail only: never leave it off in a session that reads real mail.
+
 Not covered yet: paging for oversized bodies (issue #249, later step) and the prompts mailrag sends to its own LLM.
 
 ## Collection discovery & selection
