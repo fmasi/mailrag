@@ -1027,7 +1027,15 @@ def get_attachment(
 # these on the wire (ids, hashes, counts and scan statistics stay verbatim: ids must
 # round-trip as keys). A tool missing here fails ``test_every_tool_has_a_spec``.
 _BODY = 200_000
+_ID = Rule("id", 1100, ident=True)
+# String values that are the server's own words or operator config, never mail text.
+_VERBATIM = frozenset(
+    {"sha256", "collection", "root", "text_status", "text_coverage", "stop_reason", "note", "name"}
+)
 _META = {
+    "thread_id": _ID,
+    "message_id": _ID,
+    "message_ids": _ID,
     "subject": Rule("subject"),
     "from": Rule("from"),
     "to": Rule("to", 600),
@@ -1046,9 +1054,14 @@ TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "grep_email": {"matches": {**_META, "matches": Rule("match", 400)}},
     "answer_question": {
         "answer": Rule("answer", 20_000, multiline=True),
-        "sources": {"subject": Rule("subject")},
+        "sources": {"subject": Rule("subject"), "thread_id": _ID},
     },
-    "list_attachments": {"filename": Rule("filename"), "mime": Rule("mime", 100)},
+    "list_attachments": {
+        "filename": Rule("filename"),
+        "mime": Rule("mime", 100),
+        "thread_id": _ID,
+        "message_id": _ID,
+    },
     "get_attachment": {
         "filename": Rule("filename"),
         "mime": Rule("mime", 100),
@@ -1067,7 +1080,7 @@ def _sealed(tool: str) -> Callable:
     def decorate(fn: Callable) -> Callable:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            return seal(fn(*args, **kwargs), TOOL_SPECS[tool])
+            return seal(fn(*args, **kwargs), TOOL_SPECS[tool], verbatim=_VERBATIM)
 
         return wrapper
 

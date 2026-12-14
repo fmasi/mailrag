@@ -149,12 +149,15 @@ class Rule:
     kind: str
     max_chars: int = DEFAULT_FIELD_MAX
     multiline: bool = False
+    ident: bool = False  # an id: kept verbatim only if it is plain printable ASCII
 
 
 Spec = Mapping[str, Union[Rule, "Spec"]]  # type: ignore[misc]
 
 
 _DEFAULT = Rule("text")
+_PLAIN_ID = re.compile(r"[!-~]{1,250}")
+_UNNAMED = Rule("field")
 
 
 def _apply(rule: Rule, value: Any, nonce: str, stats: Dict[str, Any]) -> Any:
@@ -163,6 +166,8 @@ def _apply(rule: Rule, value: Any, nonce: str, stats: Dict[str, Any]) -> Any:
         return value
     if isinstance(value, (list, tuple)):
         return [_apply(rule, v, nonce, stats) for v in value]
+    if rule.ident and isinstance(value, str) and _PLAIN_ID.fullmatch(value):
+        return value  # a well-formed id must round-trip as a key
     if isinstance(value, bytes):
         value = value.decode("utf-8", "replace")
     elif not isinstance(value, str):
@@ -176,6 +181,22 @@ def _apply(rule: Rule, value: Any, nonce: str, stats: Dict[str, Any]) -> Any:
 def _seal_dict(
     row: Dict[str, Any], spec: Spec, nonce: str, stats: Dict[str, Any], path: str
 ) -> None:
+    # Fail closed: a key the spec does not name is fenced too, unless it is declared
+    # verbatim. A new result key therefore cannot leak mail text by being forgotten.
+    verbatim = stats.get("verbatim", frozenset())
+    for key in list(row):
+        if key in spec or key in verbatim or key == "_untrusted":
+            continue
+        value = row[key]
+        if isinstance(value, dict):
+            _seal_dict(value, {}, nonce, stats, f"{path}{key}.")
+        elif isinstance(value, (list, tuple)) and any(isinstance(v, dict) for v in value):
+            row[key] = _seal_nested(value, {}, nonce, stats, f"{path}{key}.")
+        else:
+            stats["wrapped"] = False
+            row[key] = _apply(_UNNAMED, value, nonce, stats)
+            if stats["wrapped"]:
+                stats["fields"].add(f"{path}{key}")
     for key, rule in spec.items():
         if key not in row:
             continue
@@ -198,32 +219,35 @@ def _seal_nested(value: Any, spec: Spec, nonce: str, stats: Dict[str, Any], path
     return _apply(_DEFAULT, value, nonce, stats)  # raw text where rows were expected
 
 
-def seal(result: Any, spec: Spec, nonce: Optional[str] = None) -> Any:
+def seal(
+    result: Any, spec: Spec, nonce: Optional[str] = None, verbatim: frozenset = frozenset()
+) -> Any:
     """Fence the mail-derived keys of a tool result in place and mark it untrusted.
 
     ``result`` is a dict or a list of dicts. Keys not named in ``spec`` (ids, hashes,
     counts, scan statistics) are left verbatim. Each dict gains
     ``_untrusted: {id, fields, stripped_chars}``. A list result gets one id for the
     whole call. Fails closed: text where a row was expected, bytes, or a dict under a
-    text rule is fenced rather than passed through. A row already sealed is left alone.
+    text rule is fenced rather than passed through, and so is any string under a key the
+    spec does not name unless ``verbatim`` lists it. A row already sealed is left alone.
     """
     nonce = nonce or new_nonce()
     if isinstance(result, list):
         for i, row in enumerate(result):
             if isinstance(row, dict):
-                _seal_row(row, spec, nonce)
+                _seal_row(row, spec, nonce, verbatim)
             else:
                 result[i] = _apply(_DEFAULT, row, nonce, {"stripped": 0})
         return result
     if isinstance(result, dict):
-        _seal_row(result, spec, nonce)
+        _seal_row(result, spec, nonce, verbatim)
     return result
 
 
-def _seal_row(row: Dict[str, Any], spec: Spec, nonce: str) -> None:
+def _seal_row(row: Dict[str, Any], spec: Spec, nonce: str, verbatim: frozenset) -> None:
     if "_untrusted" in row:
         return
-    stats: Dict[str, Any] = {"stripped": 0, "fields": set(), "wrapped": False}
+    stats: Dict[str, Any] = {"stripped": 0, "fields": set(), "wrapped": False, "verbatim": verbatim}
     _seal_dict(row, spec, nonce, stats, "")
     row["_untrusted"] = {
         "id": nonce,
