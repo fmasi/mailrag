@@ -20,7 +20,14 @@ from src.untrusted import block, fence_enabled, new_nonce
 # the default is generous so ordinary threads are never cut; see docs/MCP_SERVER.md.
 DEFAULT_THREAD_CHARS = 40_000
 
-_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)|!\[[^\]]*\]\[[^\]]*\]|<img\b[^>]*>", re.I)
+# Whole constructs, bounded to one line so unclosed input stays linear: an image
+# opener `![` takes the rest of its line, an image-like tag takes everything up to
+# its `>` (or the line end), and a `[x]: url` reference definition takes its line.
+_IMAGE = re.compile(
+    r"!\[[^\n]*|<\s*/?\s*(?:img|image|source|picture|svg|video|audio|iframe)\b[^>\n]*>?"
+    r"|^[ \t]*\[[^\]\n]+\]:[ \t]*\S[^\n]*",
+    re.I | re.M,
+)
 
 _PREFACE = (
     "Answer the question using only the email threads below. Each thread sits between "
@@ -39,13 +46,13 @@ def thread_chars() -> int:
     """The per-thread budget: ``MAILRAG_ANSWER_THREAD_CHARS`` or the default (0 = unbounded)."""
     raw = os.environ.get("MAILRAG_ANSWER_THREAD_CHARS", "").strip()
     try:
-        return max(int(raw), 0) if raw else DEFAULT_THREAD_CHARS
+        return int(raw) if raw and int(raw) >= 0 else DEFAULT_THREAD_CHARS
     except ValueError:
         return DEFAULT_THREAD_CHARS
 
 
 def strip_images(text: str) -> str:
-    """Remove markdown and HTML images from an answer."""
+    """Remove markdown and HTML images, and link reference definitions, from an answer."""
     return _IMAGE.sub("[image removed]", text)
 
 

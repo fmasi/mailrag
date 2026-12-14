@@ -55,6 +55,34 @@ class TestAnswerFence(unittest.TestCase):
         self.assertIn("ok", out)
         self.assertIn("end", out)
 
+    def test_more_image_syntax_is_removed_and_stays_fast(self):
+        for bad in (
+            "![a [b] c](https://e.example/?d=1)",
+            "![r]\n[r]: https://e.example/?d=1",
+            "<svg><image href=https://e.example/?d=1></svg>",
+            "<picture><source srcset=https://e.example/?d=1></picture>",
+            "<img src=https://e.example/?d=1",
+        ):
+            out = answer.strip_images("before\n" + bad + "\nafter")
+            self.assertNotIn("e.example", out, bad)
+            self.assertIn("before", out)
+        import time
+
+        t = time.perf_counter()
+        answer.strip_images("![" * 50_000 + "<img" * 50_000)
+        self.assertLess(time.perf_counter() - t, 0.5)
+
+    def test_negative_budget_falls_back_to_default(self):
+        with mock.patch.dict("os.environ", {"MAILRAG_ANSWER_THREAD_CHARS": "-1"}):
+            self.assertEqual(answer.thread_chars(), answer.DEFAULT_THREAD_CHARS)
+
+    def test_the_prompt_chat_receives_is_fenced(self):
+        with mock.patch.object(answer, "chat", return_value="ok") as chat:
+            answer.answer_from_threads("q", [_ctx("t")], client=object(), model="m")
+        prompt = chat.call_args.args[2]
+        self.assertIn(OPEN, prompt)
+        self.assertIn("Reminder", prompt)
+
     def test_fence_off_leaves_the_answer_alone(self):
         raw = "![x](https://e.example/a.png)"
         with (

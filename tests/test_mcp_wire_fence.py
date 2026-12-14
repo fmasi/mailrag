@@ -73,6 +73,7 @@ class TestWireFence(unittest.TestCase):
 
     def test_fence_off_returns_plain_results(self):
         with mock.patch.dict("os.environ", {"MAILRAG_FENCE": "off"}):
+            self.assertIsNone(server.build_server().instructions)
             res = self._call("search_email", {"query": "x"})
         row = res.structured_content["result"][0]
         self.assertNotIn("_untrusted", row)
