@@ -59,21 +59,56 @@ def _prov_kwargs(model: str, provenance) -> Dict[str, str]:
     }
 
 
+# After this many endpoint failures in a row the sweep stops and leaves the rest
+# pending for the next tick. A model that cannot load stops it at the first one.
+_MAX_CONSECUTIVE_UNAVAILABLE = 3
+
+
+class Outcome(str):
+    """A per-file outcome string. ``stop`` means: do not try the remaining files."""
+
+    stop = False
+
+
+def _unavailable(stop: bool = False) -> "Outcome":
+    out = Outcome("unavailable")
+    out.stop = stop
+    return out
+
+
+def is_load_failure(exc: BaseException) -> bool:
+    """True when the server refused to load the model (LM Studio: HTTP 400 "Failed to load model").
+
+    That is the machine's state (memory guard, another model holding the GPU), the same
+    for every message, so retrying it once per email only repeats the failed load.
+    """
+    seen = 0
+    cur: BaseException | None = exc
+    while cur is not None and seen < 10:
+        if "failed to load model" in str(cur).lower():
+            return True
+        cur = cur.__cause__ or cur.__context__
+        seen += 1
+    return False
+
+
 def classify_failure(exc: BaseException) -> str:
     """``"unavailable"`` if *exc* means the endpoint is down, else ``"error"``.
 
     Walks the ``__cause__``/``__context__`` chain because the OpenAI-compatible
     clients wrap the underlying socket error.
     """
+    if is_load_failure(exc):
+        return _unavailable(stop=True)
     seen = 0
     cur: BaseException | None = exc
     while cur is not None and seen < 10:
         if isinstance(cur, (ConnectionError, TimeoutError)) or type(cur).__name__ in (
             _TRANSIENT_EXC_NAMES
         ):
-            return "unavailable"
+            return _unavailable()
         if isinstance(cur, OSError) and not isinstance(cur, FileNotFoundError):
-            return "unavailable"
+            return _unavailable()
         cur = cur.__cause__ or cur.__context__
         seen += 1
     return "error"
@@ -254,7 +289,10 @@ def run_pass(
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = {ex.submit(_work, item): item for item in todo}
+            streak, stopped = 0, False
             for fut in as_completed(futures):
+                if fut.cancelled():
+                    continue
                 try:
                     path, sha, record, mid, chash = fut.result()
                     cache.put(
@@ -265,21 +303,35 @@ def run_pass(
                         **_prov_kwargs(model, provenance),
                     )
                     _record(path, "done")
+                    streak = 0
                 except Exception as exc:  # leave uncached so a rerun retries it
                     outcome = classify_failure(exc)
                     print(f"  pass2 {outcome} on {futures[fut][0]}: {exc}")
                     _record(futures[fut][0], outcome)
+                    streak = streak + 1 if outcome == "unavailable" else 0
+                    if not stopped and (
+                        getattr(outcome, "stop", False) or streak >= _MAX_CONSECUTIVE_UNAVAILABLE
+                    ):
+                        stopped = True
+                        print("  pass2: endpoint unavailable; stopping the sweep")
+                        for other in futures:
+                            other.cancel()  # queued work never starts; running calls finish
                 _tick()
         if bar is not None:
             bar.close()
         return counts
 
+    streak = 0
     for path in paths:
         outcome = process_file(
             path, cache, load_email, summarize, model, provenance, sha=sha_of.get(path)
         )
         _record(path, outcome)
         _tick()
+        streak = streak + 1 if outcome == "unavailable" else 0
+        if getattr(outcome, "stop", False) or streak >= _MAX_CONSECUTIVE_UNAVAILABLE:
+            print("  pass2: endpoint unavailable; stopping the sweep, the rest stay pending")
+            break
     if bar is not None:
         bar.close()
     return counts
