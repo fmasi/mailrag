@@ -376,7 +376,10 @@ it too: before judging, a tick checks that claim file and LM Studio's loaded
 models, and if another project is using a different large model it fetches mail
 but leaves judging to the next tick (the run reads `partial`, `judge deferred`).
 Otherwise it claims LM Studio for 15 minutes, re-stamps the claim every 10 minutes
-during a long sweep, and deletes it when the sweep ends. If your endpoints live
+during a long sweep, and deletes it when the sweep ends. If the server refuses to load the
+model (LM Studio's HTTP 400 "Failed to load model", for example from its memory guard), the
+sweep stops at that first failure, releases the claim and leaves the mail for the next tick;
+three endpoint failures in a row stop it the same way. If your endpoints live
 elsewhere, edit that block in the generated unit. The CLI has no flag for it. Only
 the Python helpers in `src/sync/schedule.py` take an `environment=` override. The backstop is
 `sync --status`.

@@ -327,7 +327,8 @@ def judge_pending(
         # stage outage however many messages it touched — not N failures.
         log.warning("judge endpoint unavailable for %d message(s)", len(unavailable_paths))
         report.skipped_stages.append("judge")
-        report.messages.append(f"judge deferred: endpoint unavailable ({len(unavailable_paths)})")
+        deferred = len(by_path) - len(succeeded) - len(errored_paths)
+        report.messages.append(f"judge deferred: endpoint unavailable ({deferred} message(s))")
 
     failed_keys = [by_path[p] for p in errored_paths if p in by_path]
     # Attempts are spent only on failures attributable to the MESSAGE. The
@@ -349,6 +350,14 @@ def judge_pending(
         and len(errored_paths) == len(by_path)
         and not _endpoint_is_up(model, probe_fn)
     )
+    if failed_keys and unavailable_paths:
+        # The sweep stopped on an endpoint failure, so the same outage can have produced
+        # these errors (a request in flight when the model went away). Record them, but
+        # do not spend the messages' retry budget on them.
+        for key in failed_keys:
+            state.record_error(account.id, key, "pass-2 judge failed (endpoint unavailable)")
+        report.errors += len(errored_paths)
+        return report
     if failed_keys and looks_like_an_outage:
         for key in failed_keys:
             state.record_error(account.id, key, "pass-2 judge failed (whole sweep failed)")

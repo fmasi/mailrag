@@ -359,6 +359,36 @@ class TestJudgeStage(_RunnerTest):
         self.assertEqual(share.calls, [("gate", "m"), ("release", "m")])
         self.assertEqual(report.judged, 1)
 
+    def test_an_endpoint_stop_defers_without_charging_attempts(self):
+        """A sweep that stopped on the first load failure: the rest were never tried,
+        nothing is charged, the claim is released and every message is still pending."""
+        for i in range(3):
+            self._deliver(f"m{i}", f"<{i}@x>", mtime=1000 + i)
+        self._sync()
+        share = _FakeShare()
+
+        def stopped(*, profile, paths, model, workers, on_outcome=None):
+            on_outcome(paths[0], "unavailable")  # the rest are never attempted
+            return {"unavailable": 1, "unattempted": len(paths) - 1}
+
+        report = judge_pending(
+            self.account,
+            self.state,
+            profile=self._profile(),
+            model="m",
+            run_pass_fn=stopped,
+            share=share,
+        )
+        self.assertIn("judge", report.skipped_stages)
+        self.assertEqual(report.errors, 0)
+        self.assertEqual(self.state.counts("acct")["pending_judge"], 3)
+        self.assertEqual(share.calls[-1], ("release", "m"))
+        self.assertTrue(any("3 message(s)" in m for m in report.messages))
+        for row in self.state.rows(
+            "acct", [r["message_key"] for r in self.state.pending("acct", "judged")]
+        ):
+            self.assertEqual(row["attempts"], 0)
+
     def test_the_claim_is_released_even_when_the_sweep_dies(self):
         self._deliver("m1", "<1@x>", mtime=1000)
         self._sync()
