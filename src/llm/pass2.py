@@ -85,7 +85,12 @@ def is_load_failure(exc: BaseException) -> bool:
     seen = 0
     cur: BaseException | None = exc
     while cur is not None and seen < 10:
-        if "failed to load model" in str(cur).lower():
+        # Both: the status says the server rejected the request, the text says why. The
+        # text alone would let a mail that quotes the phrase stop every tick.
+        status_400 = getattr(cur, "status_code", None) == 400 or (
+            type(cur).__name__ == "BadRequestError"
+        )
+        if status_400 and "failed to load model" in str(cur).lower():
             return True
         cur = cur.__cause__ or cur.__context__
         seen += 1
@@ -123,7 +128,7 @@ def process_file(
     provenance=None,
     sha: Optional[str] = None,
 ) -> str:
-    """Summarize+judge one file unless cached. Returns 'cached' | 'done' | 'error'.
+    """Summarize+judge one file unless cached. Returns 'cached' | 'done' | 'error' | 'unavailable'.
 
     *sha* lets a caller that already hashed *path* (e.g. run_pass's serial
     sweep, reusing the ``--limit`` bounding loop's hash) pass the digest
@@ -194,7 +199,8 @@ def run_pass(
     the calling thread so the single connection is never touched concurrently.
 
     *on_outcome* is called as ``on_outcome(path, outcome)`` for every path, with
-    outcome in ``{"cached", "done", "error"}``.  Aggregate counts alone cannot
+    outcome in ``{"cached", "done", "error", "unavailable"}``. When the sweep stops early on an
+    endpoint failure, the counts gain ``unattempted`` (files left pending, never tried).  Aggregate counts alone cannot
     tell a caller WHICH files succeeded — and with ``workers > 1`` results do not
     even arrive in input order — so any caller that records per-message state
     must use this rather than inferring from the counts.
@@ -290,6 +296,9 @@ def run_pass(
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = {ex.submit(_work, item): item for item in todo}
             streak, stopped = 0, False
+            limit_streak = max(
+                _MAX_CONSECUTIVE_UNAVAILABLE, workers + 1
+            )  # in-flight calls fail together
             for fut in as_completed(futures):
                 if fut.cancelled():
                     continue
@@ -309,28 +318,38 @@ def run_pass(
                     print(f"  pass2 {outcome} on {futures[fut][0]}: {exc}")
                     _record(futures[fut][0], outcome)
                     streak = streak + 1 if outcome == "unavailable" else 0
-                    if not stopped and (
-                        getattr(outcome, "stop", False) or streak >= _MAX_CONSECUTIVE_UNAVAILABLE
-                    ):
+                    if not stopped and (getattr(outcome, "stop", False) or streak >= limit_streak):
                         stopped = True
-                        print("  pass2: endpoint unavailable; stopping the sweep")
                         for other in futures:
                             other.cancel()  # queued work never starts; running calls finish
                 _tick()
+        if stopped:
+            counts["unattempted"] = sum(1 for f in futures if f.cancelled())
+            print(
+                "  pass2: endpoint unavailable; stopped the sweep, "
+                f"{counts['unattempted']} file(s) not attempted and left pending"
+            )
         if bar is not None:
             bar.close()
         return counts
 
     streak = 0
-    for path in paths:
+    for i, path in enumerate(paths):
         outcome = process_file(
             path, cache, load_email, summarize, model, provenance, sha=sha_of.get(path)
         )
         _record(path, outcome)
         _tick()
-        streak = streak + 1 if outcome == "unavailable" else 0
+        if outcome == "unavailable":
+            streak += 1
+        elif outcome != "cached":
+            streak = 0
         if getattr(outcome, "stop", False) or streak >= _MAX_CONSECUTIVE_UNAVAILABLE:
-            print("  pass2: endpoint unavailable; stopping the sweep, the rest stay pending")
+            counts["unattempted"] = len(paths) - i - 1
+            print(
+                "  pass2: endpoint unavailable; stopping the sweep, "
+                f"{counts['unattempted']} file(s) not attempted and left pending"
+            )
             break
     if bar is not None:
         bar.close()
