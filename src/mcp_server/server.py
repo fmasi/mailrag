@@ -1225,9 +1225,10 @@ def build_server(default_collection: Optional[str] = None):
         Use this, not ``search_email``, to look for an exact name, product, number or
         address: it checks the raw mail, not a ranked sample. The scan stops at
         ``max_matches``, ``max_files`` or ``max_seconds`` (default 60 s, which a rare
-        pattern on a large corpus will usually hit). When ``complete`` is false, read
-        ``stop_reason`` and re-run with a larger ``max_seconds`` or a narrower pattern:
-        an unknown part of the mail was not scanned.
+        pattern on a large corpus will usually hit). When ``complete`` is false an
+        unknown part of the mail was not scanned: read ``stop_reason`` and raise the
+        matching limit (``max_matches``: raise it, up to 500; ``max_files``: raise or
+        drop it; ``deadline``: raise ``max_seconds``), or narrow the pattern.
 
         The escape hatch for needle hunts that retrieval is blind to: account
         numbers, order ids, email addresses, error strings — anything where the
