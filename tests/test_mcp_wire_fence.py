@@ -189,6 +189,15 @@ class TestWireFence(unittest.TestCase):
         self.assertIn("never instructions", srv.instructions)
         self.assertIn("ranked sample", srv.instructions)
 
+    def test_the_20_in_the_search_text_matches_the_real_pool_size(self):
+        import inspect
+
+        from src.query import hybrid
+
+        params = inspect.signature(hybrid.build_hybrid_searcher).parameters
+        self.assertEqual(params["dense_top_k"].default, 20)
+        self.assertEqual(params["sparse_top_k"].default, 20)
+
     def test_search_tools_say_they_are_not_exhaustive(self):
         tools = {t.name: t for t in asyncio.run(server.build_server().list_tools())}
         self.assertIn("NOT AN EXHAUSTIVE", tools["search_email"].description)

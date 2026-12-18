@@ -1049,7 +1049,7 @@ SEARCH_GUIDANCE = (
     "necessarily the newest. Not finding a thread in the results is not evidence that it does not "
     "exist. To find mail about a person, product or topic, include names, dates and specifics in "
     "the query, and run several narrower searches. To find an exact word, name, number or address, "
-    "use grep_email (it reads the raw mail and says when its scan was cut short). The result dates show how far back the sample reaches."
+    "use grep_email (it reads the raw mail and says when its scan was cut short). The dates in the results show what the sample happened to include, not a time window."
 )
 
 
@@ -1165,8 +1165,8 @@ def build_server(default_collection: Optional[str] = None):
         and ``top_k`` only trims that sample (raising it does not find more). Not seeing
         a thread here does not mean it is absent. Query with specifics (names, dates,
         subject words) and repeat with narrower queries; for an exact name, number or
-        address use ``grep_email``. Check the ``date`` fields to see how far back the
-        sample reaches.
+        address use ``grep_email``. The ``date`` fields show what the sample happened to include,
+        not a time window.
 
         Each hit is a compact ``snippet`` window around the match plus metadata
         (subject, date, from, to, message-ids, attachment names) — NOT the full
@@ -1222,11 +1222,12 @@ def build_server(default_collection: Optional[str] = None):
     ) -> Dict[str, Any]:
         """Exact literal/regex search over the RAW email corpus — no embeddings.
 
-        Use this, not ``search_email``, to find every mention of a name, product,
-        number or address: it checks the raw mail, not a ranked sample. The scan stops
-        at ``max_matches``, so when ``complete`` is false some mail (possibly the
-        newest) was not scanned; narrow the pattern or raise
-        the budget.
+        Use this, not ``search_email``, to look for an exact name, product, number or
+        address: it checks the raw mail, not a ranked sample. The scan stops at
+        ``max_matches``, ``max_files`` or ``max_seconds`` (default 60 s, which a rare
+        pattern on a large corpus will usually hit). When ``complete`` is false, read
+        ``stop_reason`` and re-run with a larger ``max_seconds`` or a narrower pattern:
+        an unknown part of the mail was not scanned.
 
         The escape hatch for needle hunts that retrieval is blind to: account
         numbers, order ids, email addresses, error strings — anything where the
