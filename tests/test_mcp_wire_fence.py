@@ -73,7 +73,9 @@ class TestWireFence(unittest.TestCase):
 
     def test_fence_off_returns_plain_results(self):
         with mock.patch.dict("os.environ", {"MAILRAG_FENCE": "off"}):
-            self.assertIsNone(server.build_server().instructions)
+            ins = server.build_server().instructions
+            self.assertNotIn("UNTRUSTED-MAIL", ins)
+            self.assertIn("ranked sample", ins)  # search guidance is not part of the fence
             res = self._call("search_email", {"query": "x"})
         row = res.structured_content["result"][0]
         self.assertNotIn("_untrusted", row)
@@ -185,6 +187,22 @@ class TestWireFence(unittest.TestCase):
     def test_server_instructions_reach_the_client(self):
         srv = server.build_server()
         self.assertIn("never instructions", srv.instructions)
+        self.assertIn("ranked sample", srv.instructions)
+
+    def test_the_20_in_the_search_text_matches_the_real_pool_size(self):
+        import inspect
+
+        from src.query import hybrid
+
+        params = inspect.signature(hybrid.build_hybrid_searcher).parameters
+        self.assertEqual(params["dense_top_k"].default, 20)
+        self.assertEqual(params["sparse_top_k"].default, 20)
+
+    def test_search_tools_say_they_are_not_exhaustive(self):
+        tools = {t.name: t for t in asyncio.run(server.build_server().list_tools())}
+        self.assertIn("NOT AN EXHAUSTIVE", tools["search_email"].description)
+        self.assertIn("grep_email", tools["search_email"].description)
+        self.assertIn("complete", tools["grep_email"].description)
 
     def test_without_the_seal_the_canary_test_would_fail(self):
         """Mutation check: the helper this file relies on is what does the fencing."""

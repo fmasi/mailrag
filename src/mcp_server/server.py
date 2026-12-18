@@ -1043,6 +1043,25 @@ _META = {
     "last_date": Rule("date", 100),
     "attachment_names": Rule("filename"),
 }
+SEARCH_GUIDANCE = (
+    "search_email returns a ranked sample, not a complete list: it looks at the best 20 matching "
+    "passages, so a broad query returns only a few of the many threads that match, and not "
+    "necessarily the newest. Not finding a thread in the results is not evidence that it does not "
+    "exist. To find mail about a person, product or topic, include names, dates and specifics in "
+    "the query, and run several narrower searches. To find an exact word, name, number or address, "
+    "use grep_email (it reads the raw mail and says when its scan was cut short). The dates in the results show what the sample happened to include, not a time window."
+)
+
+
+def server_instructions() -> str:
+    """What the server tells the client once per session.
+
+    The search guidance always applies. The fence paragraph is added unless the operator
+    turned the fence off (``MAILRAG_FENCE=off``, benchmarks only).
+    """
+    return SEARCH_GUIDANCE + (" " + SERVER_INSTRUCTIONS if fence_enabled() else "")
+
+
 TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "list_collections": {},
     "search_email": {
@@ -1109,7 +1128,7 @@ def build_server(default_collection: Optional[str] = None):
     """
     from mcp.server import MCPServer
 
-    server = MCPServer(SERVER_NAME, instructions=SERVER_INSTRUCTIONS if fence_enabled() else None)
+    server = MCPServer(SERVER_NAME, instructions=server_instructions())
     scoped = _session_scoped(default_collection)
 
     @server.tool(name="list_collections")
@@ -1138,7 +1157,16 @@ def build_server(default_collection: Optional[str] = None):
         max_chars: int = DEFAULT_SEARCH_MAX_CHARS,
         full: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Search the indexed email corpus; return relevant threads (bounded).
+        """Search the indexed email corpus; return the best-matching threads (bounded).
+
+        THIS IS A RANKED SAMPLE, NOT AN EXHAUSTIVE LIST. Retrieval takes the 20 best
+        matching passages and groups them into threads, so a broad query ("Claudette")
+        returns a handful of the matching threads, ranked by relevance and not by date,
+        and ``top_k`` only trims that sample (raising it does not find more). Not seeing
+        a thread here does not mean it is absent. Query with specifics (names, dates,
+        subject words) and repeat with narrower queries; for an exact name, number or
+        address use ``grep_email``. The ``date`` fields show what the sample happened to include,
+        not a time window.
 
         Each hit is a compact ``snippet`` window around the match plus metadata
         (subject, date, from, to, message-ids, attachment names) — NOT the full
@@ -1147,7 +1175,8 @@ def build_server(default_collection: Optional[str] = None):
         Args:
             query: Natural-language search query.
             collection: Corpus to search (default: server-resolved collection).
-            top_k: Maximum number of threads to return (default 5).
+            top_k: Maximum number of threads to return from the sample (default 5; the
+                sample itself is at most 20 passages, so large values add little).
             mode: Retrieval leg — ``hybrid`` (default), ``dense`` or ``sparse``.
             max_chars: Snippet window size per hit (default 500, hard cap 4000).
             full: Return the full thread text instead of a snippet (default False).
@@ -1192,6 +1221,14 @@ def build_server(default_collection: Optional[str] = None):
         max_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Exact literal/regex search over the RAW email corpus — no embeddings.
+
+        Use this, not ``search_email``, to look for an exact name, product, number or
+        address: it checks the raw mail, not a ranked sample. The scan stops at
+        ``max_matches``, ``max_files`` or ``max_seconds`` (default 60 s, which a rare
+        pattern on a large corpus will usually hit). When ``complete`` is false an
+        unknown part of the mail was not scanned: read ``stop_reason`` and raise the
+        matching limit (``max_matches``: raise it, up to 500; ``max_files``: raise or
+        drop it; ``deadline``: raise ``max_seconds``), or narrow the pattern.
 
         The escape hatch for needle hunts that retrieval is blind to: account
         numbers, order ids, email addresses, error strings — anything where the
