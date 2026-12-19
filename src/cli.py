@@ -682,7 +682,11 @@ def _cmd_sync(args):
     try:
         accounts = _sync_accounts(args)
 
+        if args.check_source and not args.status:
+            raise ValueError("--check-source goes with --status")
+
         if args.status:
+            behind = False
             from src.sync.health import health_warnings  # noqa: PLC0415
 
             for account in accounts:
@@ -732,7 +736,9 @@ def _cmd_sync(args):
                     now=datetime.now(timezone.utc),
                 ):
                     print(f"  WARNING: {warning}")
-            return 0
+                if args.check_source:
+                    behind |= _check_source(account, state)
+            return 1 if behind else 0
 
         if args.requeue:
             for account in accounts:
@@ -877,6 +883,28 @@ def _install_sync_agent(args, accounts):
     return 0
 
 
+def _check_source(account, state) -> bool:
+    """Print how the index compares with the mailbox; True unless it is up to date."""
+    from datetime import datetime, timezone  # noqa: PLC0415
+
+    from src.sync.factory import build_source  # noqa: PLC0415
+    from src.sync.freshness import source_lag_warning  # noqa: PLC0415
+
+    source = None
+    try:
+        source = build_source(account)
+        warning = source_lag_warning(
+            account, source, state.newest_indexed(account.id), datetime.now(timezone.utc)
+        )
+    except Exception as exc:  # noqa: BLE001 — "could not look" is itself the alarm
+        warning = f"could not check the mailbox: {exc}"
+    finally:
+        if source is not None:
+            source.close()
+    print(f"  WARNING: {warning}" if warning else "  source: up to date")
+    return warning is not None
+
+
 def _configure_sync(p):
     p.add_argument(
         "--accounts", default=None, help="accounts.yaml (default ~/.mailrag/accounts.yaml)"
@@ -884,6 +912,12 @@ def _configure_sync(p):
     p.add_argument("--account", default=None, help="sync only this account id")
     p.add_argument("--state", default=None, help="sync state DB (default ~/.mailrag/sync_state.db)")
     p.add_argument("--status", action="store_true", help="print sync state and exit")
+    p.add_argument(
+        "--check-source",
+        action="store_true",
+        help="with --status: ask the mailbox (read-only, dates only) whether mail is waiting "
+        "unindexed for over 24h; exits 1 if so or if it cannot tell",
+    )
     p.add_argument(
         "--requeue",
         action="store_true",

@@ -398,6 +398,20 @@ in `src/sync/health.py` split by what the evidence actually supports:
 | no run has EVER completed successfully | no `ok` run on record | The install has never worked at all. |
 | index is stale — last SUCCESSFUL sync was *N*h ago | over **24 h** since the last `ok` | Informational. Longer than a closed night, shorter than a lost day. |
 
+All of these read the ledger, so none can see mail that never reached it. For that,
+ask the mailbox:
+
+```bash
+./mailrag sync --status --check-source
+```
+
+It reads arrival dates only (read-only, no bodies or subjects) and warns when mail
+newer than anything indexed has waited more than 24 h. It also warns when it cannot
+look (no login, a `maildir` source, nothing indexed yet), and exits 1 on any such
+warning so a monitor can act on it. It needs the account's secret and a network, so
+it is not part of a plain `--status`. It cannot see a gap older than the newest
+indexed message.
+
 The staleness bound was **48 h** when the interval was 12 h. Against the 4 h
 interval actually installed, that let twelve consecutive missed ticks pass without
 a word — which is how a 20 h outage went unnoticed until someone thought to ask.

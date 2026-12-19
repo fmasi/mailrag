@@ -454,6 +454,14 @@ class SyncState:
             )
         )
 
+    def newest_indexed(self, account_id: str) -> Optional[str]:
+        """Arrival date of the newest message that reached the index, or None."""
+        row = self._conn.execute(
+            "SELECT MAX(internal_date) FROM messages WHERE account_id=? AND indexed_at IS NOT NULL",
+            (account_id,),
+        ).fetchone()
+        return row[0] if row else None
+
     def record_poison(self, account_id: str, *, folder: str, source_uid: str, error: str) -> None:
         """Durably park a message that could not even be parsed.
 
