@@ -146,12 +146,16 @@ class TestCheckSourceCommand(unittest.TestCase):
         self.assertNotIn("example.com", out.getvalue())
 
     def test_check_source_without_status_is_refused(self):
+        out = io.StringIO()
         with (
             mock.patch("src.cli._sync_accounts", return_value=[]),
             mock.patch("src.cli._sync_state_path"),
-            self.assertRaisesRegex(ValueError, "goes with --status"),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(out),
         ):
-            main(["sync", "--check-source"])
+            code = main(["sync", "--check-source"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("--check-source goes with --status", out.getvalue())
 
 
 class TestNewestSettled(unittest.TestCase):
