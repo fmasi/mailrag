@@ -22,6 +22,10 @@ from src.sync.health import STALE_AFTER_HOURS
 _SAME_MESSAGE = timedelta(minutes=5)
 
 
+class Uncheckable(ValueError):
+    """This kind of source cannot be asked what is waiting. Safe to print."""
+
+
 def source_lag_warnings(
     account,
     source,
@@ -36,11 +40,11 @@ def source_lag_warnings(
     message lands, with nothing wrong. It cannot see a message that was fetched,
     never indexed, and is older than the newest indexed one.
 
-    Raises ``ValueError`` when the source cannot answer, so that "could not look"
+    Raises ``Uncheckable`` (or the source's own error) when the source cannot answer, so that "could not look"
     is never read as "up to date".
     """
     if not hasattr(source, "arrivals_after"):
-        raise ValueError("this source type cannot be checked")
+        raise Uncheckable("this source type cannot be checked")
     cutoff = now - timedelta(hours=stale_after_hours)
     newest = state.newest_settled(account.id, before=(now + timedelta(days=1)).isoformat())
     warnings = [] if newest else ["nothing has been indexed yet"]
@@ -53,7 +57,8 @@ def source_lag_warnings(
             continue
         folder = source.open_folder(listed)
         cursor, generation = state.get_cursor(account.id, folder.name)
-        if cursor is None or (generation and folder.generation != generation):
+        # same test as the runner: a blank generation on either side voids nothing
+        if cursor is None or (folder.generation and generation and folder.generation != generation):
             cursor = source.initial_cursor(folder)
         unfetched = [when for when in source.arrivals_after(folder, cursor) if when < cutoff]
         if unfetched:

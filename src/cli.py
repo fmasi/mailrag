@@ -888,15 +888,18 @@ def _check_source(account, state) -> int:
     from datetime import datetime, timezone  # noqa: PLC0415
 
     from src.sync.factory import build_source  # noqa: PLC0415
-    from src.sync.freshness import source_lag_warnings  # noqa: PLC0415
+    from src.sync.freshness import Uncheckable, source_lag_warnings  # noqa: PLC0415
 
     source = None
     try:
         source = build_source(account)
         warnings = source_lag_warnings(account, source, state, datetime.now(timezone.utc))
         code = 1 if warnings else 0
-    except Exception as exc:  # noqa: BLE001 — "could not look" is itself worth an alarm
+    except Uncheckable as exc:
         warnings, code = [f"could not check the mailbox: {exc}"], 2
+    except Exception as exc:  # noqa: BLE001 — "could not look" is itself worth an alarm
+        # The type only: login and secret errors spell out the address or keychain entry.
+        warnings, code = [f"could not check the mailbox ({type(exc).__name__})"], 2
     finally:
         if source is not None:
             source.close()

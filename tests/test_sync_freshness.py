@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
-from src.cli import _check_source
+from src.cli import _check_source, main
 from src.sync.freshness import source_lag_warnings
 from src.sync.imap_source import ImapSource
 from src.sync.sources import Cursor, Folder
@@ -63,6 +63,12 @@ class TestSourceLag(unittest.TestCase):
         source = _Source(inbox=[], sent=[], unfetched={"inbox": [_ago(days=9)]})
         [warning] = self._warnings(source, newest=_ago(hours=1).isoformat())
         self.assertIn("folder inbox: 1 message(s) not fetched", warning)
+
+    def test_a_folder_reporting_no_generation_keeps_its_cursor(self):
+        source = _Source(inbox=[])
+        source.list_folders = lambda: [SimpleNamespace(name="inbox", role="inbox", generation="")]
+        source.initial_cursor = lambda folder: self.fail("the cursor was thrown away")
+        self.assertEqual(self._warnings(source), [])
 
     def test_new_mail_after_a_quiet_spell_is_not_an_alarm(self):
         recent = [_ago(minutes=5)]
@@ -128,12 +134,24 @@ class TestCheckSourceCommand(unittest.TestCase):
         state = _ledger()
         out = io.StringIO()
         with (
-            mock.patch("src.sync.factory.build_source", side_effect=RuntimeError("no secret")),
+            mock.patch(
+                "src.sync.factory.build_source",
+                side_effect=RuntimeError("login as someone@example.com failed"),
+            ),
             contextlib.redirect_stdout(out),
         ):
             code = _check_source(SimpleNamespace(id="acct"), state)
         self.assertEqual(code, 2)
-        self.assertIn("could not check the mailbox: no secret", out.getvalue())
+        self.assertIn("could not check the mailbox (RuntimeError)", out.getvalue())
+        self.assertNotIn("example.com", out.getvalue())
+
+    def test_check_source_without_status_is_refused(self):
+        with (
+            mock.patch("src.cli._sync_accounts", return_value=[]),
+            mock.patch("src.cli._sync_state_path"),
+            self.assertRaisesRegex(ValueError, "goes with --status"),
+        ):
+            main(["sync", "--check-source"])
 
 
 class TestNewestSettled(unittest.TestCase):
