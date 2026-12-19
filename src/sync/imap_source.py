@@ -25,7 +25,7 @@ it, and so a user who never syncs over IMAP need not install it.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, List, Optional
 
 from src.sync.sources import (
@@ -270,6 +270,37 @@ class ImapSource:
                     folder=folder.name,
                     internal_date=_as_utc(data.get(b"INTERNALDATE") or data.get("INTERNALDATE")),
                 )
+
+    def arrivals_since(self, folder: Folder, since: datetime) -> List[datetime]:
+        """INTERNALDATE of the mail in *folder* from around *since* on (read-only).
+
+        Dates only, for the freshness check. ``SINCE`` compares whole days in the
+        server's own zone, hence the day of slack; the caller filters exactly.
+        """
+        day = (since - timedelta(days=1)).strftime("%d-%b-%Y")
+        return self._arrival_dates(folder, ["SINCE", day])
+
+    def arrivals_after(self, folder: Folder, cursor: Cursor) -> List[datetime]:
+        """INTERNALDATE of the mail above the watermark: what no sync has fetched."""
+        last_uid = int(cursor.value.get("last_uid", 0) or 0)
+        # `<n>:*` returns the highest UID even below n, hence the filter.
+        return self._arrival_dates(folder, ["UID", f"{last_uid + 1}:*"], above=last_uid)
+
+    def _arrival_dates(self, folder: Folder, criteria: list, above: int = 0) -> List[datetime]:
+        self.open_folder(folder)
+        client = self._connect()
+        try:
+            uids = [u for u in (int(x) for x in client.search(criteria)) if u > above]
+            out: List[datetime] = []
+            for i in range(0, len(uids), FETCH_BATCH):
+                resp = client.fetch(uids[i : i + FETCH_BATCH], ["INTERNALDATE"])
+                for data in resp.values():
+                    when = _as_utc(data.get(b"INTERNALDATE") or data.get("INTERNALDATE"))
+                    if when is not None:
+                        out.append(when)
+        except Exception as exc:  # noqa: BLE001
+            raise ImapError(f"could not read arrival dates in {folder.name!r}: {exc}") from exc
+        return out
 
     def advance(self, cursor: Cursor, message: RawMessage) -> Cursor:
         """Move the watermark past *message*, never backwards."""

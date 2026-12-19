@@ -682,7 +682,11 @@ def _cmd_sync(args):
     try:
         accounts = _sync_accounts(args)
 
+        if args.check_source and not args.status:
+            raise ValueError("--check-source goes with --status")
+
         if args.status:
+            checks = set()
             from src.sync.health import health_warnings  # noqa: PLC0415
 
             for account in accounts:
@@ -732,7 +736,9 @@ def _cmd_sync(args):
                     now=datetime.now(timezone.utc),
                 ):
                     print(f"  WARNING: {warning}")
-            return 0
+                if args.check_source:
+                    checks.add(_check_source(account, state))
+            return 1 if 1 in checks else 2 if 2 in checks else 0
 
         if args.requeue:
             for account in accounts:
@@ -877,6 +883,33 @@ def _install_sync_agent(args, accounts):
     return 0
 
 
+def _check_source(account, state) -> int:
+    """Compare the index with the mailbox. 0 up to date, 1 behind, 2 could not look."""
+    from datetime import datetime, timezone  # noqa: PLC0415
+
+    from src.sync.factory import build_source  # noqa: PLC0415
+    from src.sync.freshness import Uncheckable, source_lag_warnings  # noqa: PLC0415
+
+    source = None
+    try:
+        source = build_source(account)
+        warnings = source_lag_warnings(account, source, state, datetime.now(timezone.utc))
+        code = 1 if warnings else 0
+    except Uncheckable as exc:
+        warnings, code = [f"could not check the mailbox: {exc}"], 2
+    except Exception as exc:  # noqa: BLE001 — "could not look" is itself worth an alarm
+        # The type only: login and secret errors spell out the address or keychain entry.
+        warnings, code = [f"could not check the mailbox ({type(exc).__name__})"], 2
+    finally:
+        if source is not None:
+            source.close()
+    for warning in warnings:
+        print(f"  WARNING: {warning}")
+    if not warnings:
+        print("  source: up to date")
+    return code
+
+
 def _configure_sync(p):
     p.add_argument(
         "--accounts", default=None, help="accounts.yaml (default ~/.mailrag/accounts.yaml)"
@@ -884,6 +917,12 @@ def _configure_sync(p):
     p.add_argument("--account", default=None, help="sync only this account id")
     p.add_argument("--state", default=None, help="sync state DB (default ~/.mailrag/sync_state.db)")
     p.add_argument("--status", action="store_true", help="print sync state and exit")
+    p.add_argument(
+        "--check-source",
+        action="store_true",
+        help="with --status: ask the mailbox (read-only, dates only) whether mail is waiting "
+        "not fetched or not indexed after 24h; exits 1 if so, 2 if it cannot tell",
+    )
     p.add_argument(
         "--requeue",
         action="store_true",
