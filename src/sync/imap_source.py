@@ -277,11 +277,20 @@ class ImapSource:
         Dates only, for the freshness check. ``SINCE`` compares whole days in the
         server's own zone, hence the day of slack; the caller filters exactly.
         """
+        day = (since - timedelta(days=1)).strftime("%d-%b-%Y")
+        return self._arrival_dates(folder, ["SINCE", day])
+
+    def arrivals_after(self, folder: Folder, cursor: Cursor) -> List[datetime]:
+        """INTERNALDATE of the mail above the watermark: what no sync has fetched."""
+        last_uid = int(cursor.value.get("last_uid", 0) or 0)
+        # `<n>:*` returns the highest UID even below n, hence the filter.
+        return self._arrival_dates(folder, ["UID", f"{last_uid + 1}:*"], above=last_uid)
+
+    def _arrival_dates(self, folder: Folder, criteria: list, above: int = 0) -> List[datetime]:
         self.open_folder(folder)
         client = self._connect()
-        day = (since - timedelta(days=1)).strftime("%d-%b-%Y")
         try:
-            uids = [int(u) for u in client.search(["SINCE", day])]
+            uids = [u for u in (int(x) for x in client.search(criteria)) if u > above]
             out: List[datetime] = []
             for i in range(0, len(uids), FETCH_BATCH):
                 resp = client.fetch(uids[i : i + FETCH_BATCH], ["INTERNALDATE"])

@@ -686,7 +686,7 @@ def _cmd_sync(args):
             raise ValueError("--check-source goes with --status")
 
         if args.status:
-            behind = False
+            checks = set()
             from src.sync.health import health_warnings  # noqa: PLC0415
 
             for account in accounts:
@@ -737,8 +737,8 @@ def _cmd_sync(args):
                 ):
                     print(f"  WARNING: {warning}")
                 if args.check_source:
-                    behind |= _check_source(account, state)
-            return 1 if behind else 0
+                    checks.add(_check_source(account, state))
+            return 1 if 1 in checks else 2 if 2 in checks else 0
 
         if args.requeue:
             for account in accounts:
@@ -883,26 +883,28 @@ def _install_sync_agent(args, accounts):
     return 0
 
 
-def _check_source(account, state) -> bool:
-    """Print how the index compares with the mailbox; True unless it is up to date."""
+def _check_source(account, state) -> int:
+    """Compare the index with the mailbox. 0 up to date, 1 behind, 2 could not look."""
     from datetime import datetime, timezone  # noqa: PLC0415
 
     from src.sync.factory import build_source  # noqa: PLC0415
-    from src.sync.freshness import source_lag_warning  # noqa: PLC0415
+    from src.sync.freshness import source_lag_warnings  # noqa: PLC0415
 
     source = None
     try:
         source = build_source(account)
-        warning = source_lag_warning(
-            account, source, state.newest_indexed(account.id), datetime.now(timezone.utc)
-        )
-    except Exception as exc:  # noqa: BLE001 — "could not look" is itself the alarm
-        warning = f"could not check the mailbox: {exc}"
+        warnings = source_lag_warnings(account, source, state, datetime.now(timezone.utc))
+        code = 1 if warnings else 0
+    except Exception as exc:  # noqa: BLE001 — "could not look" is itself worth an alarm
+        warnings, code = [f"could not check the mailbox: {exc}"], 2
     finally:
         if source is not None:
             source.close()
-    print(f"  WARNING: {warning}" if warning else "  source: up to date")
-    return warning is not None
+    for warning in warnings:
+        print(f"  WARNING: {warning}")
+    if not warnings:
+        print("  source: up to date")
+    return code
 
 
 def _configure_sync(p):
@@ -916,7 +918,7 @@ def _configure_sync(p):
         "--check-source",
         action="store_true",
         help="with --status: ask the mailbox (read-only, dates only) whether mail is waiting "
-        "unindexed for over 24h; exits 1 if so or if it cannot tell",
+        "not fetched or not indexed after 24h; exits 1 if so, 2 if it cannot tell",
     )
     p.add_argument(
         "--requeue",

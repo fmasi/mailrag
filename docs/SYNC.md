@@ -405,12 +405,13 @@ ask the mailbox:
 ./mailrag sync --status --check-source
 ```
 
-It reads arrival dates only (read-only, no bodies or subjects) and warns when mail
-newer than anything indexed has waited more than 24 h. It also warns when it cannot
-look (no login, a `maildir` source, nothing indexed yet), and exits 1 on any such
-warning so a monitor can act on it. It needs the account's secret and a network, so
-it is not part of a plain `--status`. It cannot see a gap older than the newest
-indexed message.
+It reads arrival dates only (read-only, no bodies or subjects) and warns about mail
+that has waited more than 24 h: per folder, mail above the sync cursor that was never
+fetched; for the account, mail newer than anything indexed. Exit 1 means mail is
+waiting, exit 2 means it could not look (no login, a `maildir` source). It needs the
+account's secret and a network, so it is not part of a plain `--status`. It cannot
+see a message that was fetched, never indexed, and is older than the newest indexed
+one. Mail deferred on purpose (an LLM endpoint that is down) does show up.
 
 The staleness bound was **48 h** when the interval was 12 h. Against the 4 h
 interval actually installed, that let twelve consecutive missed ticks pass without

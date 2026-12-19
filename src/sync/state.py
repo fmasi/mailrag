@@ -454,11 +454,16 @@ class SyncState:
             )
         )
 
-    def newest_indexed(self, account_id: str) -> Optional[str]:
-        """Arrival date of the newest message that reached the index, or None."""
+    def newest_settled(self, account_id: str, *, before: str) -> Optional[str]:
+        """Arrival date of the newest message dealt with: indexed, or given up on.
+
+        Dates from *before* on are ignored: servers take INTERNALDATE from
+        whoever appends a copy, and one future date would hide everything after it.
+        """
         row = self._conn.execute(
-            "SELECT MAX(internal_date) FROM messages WHERE account_id=? AND indexed_at IS NOT NULL",
-            (account_id,),
+            "SELECT MAX(internal_date) FROM messages WHERE account_id=? "
+            "AND (indexed_at IS NOT NULL OR state='abandoned') AND internal_date < ?",
+            (account_id, before),
         ).fetchone()
         return row[0] if row else None
 
