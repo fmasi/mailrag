@@ -99,21 +99,30 @@ even with `MAILRAG_FENCE=off`.
     cap of **4000** so a single call can never emit an unbounded payload.
   - `full` (bool, default `false`) — return the full thread `text` instead of a
     snippet. The opt-in escape hatch when you genuinely need the whole body.
-- **Returns:** up to `top_k` **bounded** rows
+- **Returns:** `{results, returned, threads_in_sample, candidate_chunks, exhaustive, oldest_date, newest_date, note}`.
+  `results` holds up to `top_k` **bounded** rows
   `{thread_id, subject, num_emails, snippet, collection, date, last_date, from, to, message_ids, attachment_names}`.
-  With `full=true`, the `snippet` field is replaced by `text` (the whole thread).
+  With `full=true`, `snippet` is replaced by `text` (the whole thread), and
   `collection` names the corpus that answered.
+  `threads_in_sample` above `returned` means a larger `top_k` would show more of the
+  same sample. `candidate_chunks` is the size of the passage pool (20), and
+  `exhaustive` is always `false`. `oldest_date` and `newest_date` (`YYYY-MM-DD`) span
+  the returned rows only, not the corpus, and are `null` when no row has a readable date.
 - **Errors:** `ValueError` on a blank `query`, `top_k < 1`, `max_chars < 1`, an
   unknown `mode`, or an unconfigured corpus.
 
 ```jsonc
-// search_email("invoice from acme in march", collection="work-rag", top_k=2)
-[
-  { "thread_id": "t-91af", "subject": "Acme invoice #4021", "num_emails": 4,
-    "snippet": "…the March Acme invoice #4021 was $12,480, due 2026-04-15…",
-    "date": "2026-03-02T09:14:00+00:00", "from": "billing@acme.com",
-    "to": "you@co.com", "message_ids": ["m-01", "m-02"], "attachment_names": [] }
-]
+// search_email("invoice from acme in march", collection="work-rag", top_k=1)
+// (shown with MAILRAG_FENCE=off; with the fence on, mail fields are marked)
+{ "results": [
+    { "thread_id": "t-91af", "subject": "Acme invoice #4021", "num_emails": 4,
+      "snippet": "…the March Acme invoice #4021 was $12,480, due 2026-04-15…",
+      "date": "2026-03-02T09:14:00+00:00", "from": "billing@acme.com",
+      "to": "you@co.com", "message_ids": ["m-01", "m-02"], "attachment_names": [] }
+  ],
+  "returned": 1, "threads_in_sample": 7, "candidate_chunks": 20, "exhaustive": false,
+  "oldest_date": "2026-03-02", "newest_date": "2026-03-02",
+  "note": "Ranked sample, not a complete list: a thread missing here may still exist. …" }
 ```
 
 ### `get_thread(thread_id, collection=None, mode="hybrid")`
@@ -420,7 +429,7 @@ Only the MCP tool layer does this. The CLI and the Python functions return plain
 
 This is a label, not a shield. It helps a model keep data apart from instructions and gives tests an invariant to check. It does not stop a persuasive message that never touches the markers, and a weak model may ignore it. If your agent can send mail, run commands or fetch URLs, keep those behind permission prompts in any session that reads mail, and do not auto-approve them. Mailrag does not claim to prevent prompt injection.
 
-**Cost and the benchmark switch.** The markers are a fixed cost per fenced field (about 65 characters) plus about 100 for the `_untrusted` key, so roughly 530 characters (~130 tokens) per result row, whatever the row's size. On synthetic rows (measured 2026-12-14, `chars/4` as the token estimate): `search_email` k=10 with 300-character snippets +5.3k characters (+96%, ~+1.3k tokens); with full 6k bodies +8%; `get_thread` +2%; `grep_email` with 50 matches +20.7k characters (+140%, ~+5.2k tokens). The fence runs after retrieval, so it cannot change which mail is found or the ranking, and the added time is microseconds. It does add to what the agent reads. For retrieval and speed benchmarks, set `MAILRAG_FENCE=off` on the server to return plain results with no `_untrusted` key and no fence paragraph in the `instructions` (the search guidance stays). It is on unless the value is explicitly `off`, `0`, `false` or `no`, and it is for benchmark runs on synthetic or public mail only: never leave it off in a session that reads real mail.
+**Cost and the benchmark switch.** The markers are a fixed cost per fenced field (about 65 characters). `grep_email` rows carry only those, under one `_untrusted` key for the result, as `search_email` rows do; `get_thread` adds about 100 characters for its key. On synthetic rows (measured 2026-12-19, `chars/4` as the token estimate): `search_email` k=10 with 300-character snippets +4.5k characters (+78%, ~+1.1k tokens); with full 6k bodies +7%; `get_thread` +2%; `grep_email` with 50 matches +20.8k characters (+141%, ~+5.2k tokens). The fence runs after retrieval, so it cannot change which mail is found or the ranking, and the added time is microseconds. It does add to what the agent reads. For retrieval and speed benchmarks, set `MAILRAG_FENCE=off` on the server to return plain results with no `_untrusted` key and no fence paragraph in the `instructions` (the search guidance stays). It is on unless the value is explicitly `off`, `0`, `false` or `no`, and it is for benchmark runs on synthetic or public mail only: never leave it off in a session that reads real mail.
 
 **The answer prompt.** `answer_question`, `mailrag query` and the demo put each retrieved thread inside the same fence in the prompt sent to the local LLM, with a preface saying the fenced text is data, a reminder after it, and a per-thread budget of 40,000 characters (`MAILRAG_ANSWER_THREAD_CHARS`, `0` for no limit). Markdown and HTML images are removed from the model's answer, because an image URL is how a rendered reply leaks data. `MAILRAG_FENCE=off` restores the original plain prompt and leaves the answer alone. The effect on answer quality, and on prompt size and latency (the preface and reminder add roughly 120 words per call, plus the markers), has not been measured: no answer-quality eval exists in the repo yet, so build one and run it with the switch on and off before quoting a number.
 

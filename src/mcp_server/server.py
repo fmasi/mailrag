@@ -40,10 +40,11 @@ import contextvars
 import functools
 import logging
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.attachments.location import (  # noqa: F401 — re-exported: the public names live here
     DEFAULT_ATTACH_STORE,
@@ -352,6 +353,15 @@ def _attachment_names(ctx, store=None) -> Optional[List[str]]:
         return None
 
 
+# The pool build_hybrid_searcher retrieves before grouping into threads (pinned by a test).
+CANDIDATE_CHUNKS = 20
+SEARCH_NOTE = (
+    "Ranked sample, not a complete list: a thread missing here may still exist. "
+    "Use grep_email for an exact name, number or address."
+)
+_ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 def _thread_meta(ctx, store=None) -> Dict[str, Any]:
     """Envelope metadata for a thread's constituent emails (bounded output).
 
@@ -462,7 +472,7 @@ def list_collections(qdrant_url: Optional[str] = None, *, client=None) -> List[D
     return rows
 
 
-def search_email(
+def _search(
     query: str,
     collection: Optional[str] = None,
     top_k: int = 5,
@@ -471,8 +481,8 @@ def search_email(
     full: bool = False,
     *,
     searcher=None,
-) -> List[Dict[str, Any]]:
-    """Retrieve the email threads most relevant to ``query`` (bounded output).
+) -> Tuple[List[Dict[str, Any]], int]:
+    """The rows of :func:`search_envelope`: threads most relevant to ``query``.
 
     Runs retrieval (``mode``: ``hybrid``/``dense``/``sparse``) and expands the hits
     into attributed threads, returning up to ``top_k`` **bounded** rows. Each row
@@ -513,20 +523,73 @@ def search_email(
     # five of them.
     with _attachment_store(resolved_collection) as store:
         if full:
-            return [
+            rows = [
                 _thread_to_full_dict(c, store=store, collection=resolved_collection)
                 for c in contexts[:top_k]
             ]
-        return [
-            _thread_to_dict(
-                c,
-                query=query,
-                max_chars=max_chars,
-                store=store,
-                collection=resolved_collection,
-            )
-            for c in contexts[:top_k]
-        ]
+        else:
+            rows = [
+                _thread_to_dict(
+                    c,
+                    query=query,
+                    max_chars=max_chars,
+                    store=store,
+                    collection=resolved_collection,
+                )
+                for c in contexts[:top_k]
+            ]
+    return rows, len(contexts)
+
+
+def search_email(
+    query: str,
+    collection: Optional[str] = None,
+    top_k: int = 5,
+    mode: str = "hybrid",
+    max_chars: int = DEFAULT_SEARCH_MAX_CHARS,
+    full: bool = False,
+    *,
+    searcher=None,
+) -> List[Dict[str, Any]]:
+    """The result rows alone; the MCP tool returns :func:`search_envelope`."""
+    return _search(query, collection, top_k, mode, max_chars, full, searcher=searcher)[0]
+
+
+def _day(value: Any) -> Optional[str]:
+    """The ``YYYY-MM-DD`` prefix of a date string, or None if it has none."""
+    found = _ISO_DAY.match(value) if isinstance(value, str) else None
+    return found.group(0) if found else None
+
+
+def search_envelope(
+    query: str,
+    collection: Optional[str] = None,
+    top_k: int = 5,
+    mode: str = "hybrid",
+    max_chars: int = DEFAULT_SEARCH_MAX_CHARS,
+    full: bool = False,
+    *,
+    searcher=None,
+) -> Dict[str, Any]:
+    """Search, and say how partial the answer is.
+
+    ``{results, returned, threads_in_sample, candidate_chunks, exhaustive,
+    oldest_date, newest_date, note}``. ``threads_in_sample`` above ``returned``
+    means ``top_k`` trimmed threads off. ``exhaustive`` is always false. The dates
+    span the returned rows only and are None when no row has a readable date.
+    """
+    rows, in_sample = _search(query, collection, top_k, mode, max_chars, full, searcher=searcher)
+    days = [d for r in rows for d in (_day(r.get("date")), _day(r.get("last_date"))) if d]
+    return {
+        "results": rows,
+        "returned": len(rows),
+        "threads_in_sample": in_sample,
+        "candidate_chunks": CANDIDATE_CHUNKS,
+        "exhaustive": False,
+        "oldest_date": min(days, default=None),
+        "newest_date": max(days, default=None),
+        "note": SEARCH_NOTE,
+    }
 
 
 def get_thread(
@@ -1065,9 +1128,13 @@ def server_instructions() -> str:
 TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     "list_collections": {},
     "search_email": {
-        **_META,
-        "snippet": Rule("snippet", 8000, multiline=True),
-        "text": Rule("body", _BODY, multiline=True),
+        "results": {
+            **_META,
+            "snippet": Rule("snippet", 8000, multiline=True),
+            "text": Rule("body", _BODY, multiline=True),
+        },
+        "oldest_date": Rule("date", 100),
+        "newest_date": Rule("date", 100),
     },
     "get_thread": {**_META, "text": Rule("body", _BODY, multiline=True)},
     "grep_email": {"matches": {**_META, "matches": Rule("match", 400)}},
@@ -1156,7 +1223,7 @@ def build_server(default_collection: Optional[str] = None):
         mode: str = "hybrid",
         max_chars: int = DEFAULT_SEARCH_MAX_CHARS,
         full: bool = False,
-    ) -> List[Dict[str, Any]]:
+    ) -> Dict[str, Any]:
         """Search the indexed email corpus; return the best-matching threads (bounded).
 
         THIS IS A RANKED SAMPLE, NOT AN EXHAUSTIVE LIST. Retrieval takes the 20 best
@@ -1172,6 +1239,11 @@ def build_server(default_collection: Optional[str] = None):
         (subject, date, from, to, message-ids, attachment names) — NOT the full
         thread body. Use ``get_thread`` or ``full=True`` for the whole text.
 
+        Returns ``{results, returned, threads_in_sample, candidate_chunks,
+        exhaustive, oldest_date, newest_date, note}``; the hits are in ``results``.
+        ``threads_in_sample`` above ``returned`` means a larger ``top_k`` would show more
+        of the same sample. ``exhaustive`` is always false.
+
         Args:
             query: Natural-language search query.
             collection: Corpus to search (default: server-resolved collection).
@@ -1181,7 +1253,7 @@ def build_server(default_collection: Optional[str] = None):
             max_chars: Snippet window size per hit (default 500, hard cap 4000).
             full: Return the full thread text instead of a snippet (default False).
         """
-        return search_email(
+        return search_envelope(
             query,
             collection=collection,
             top_k=top_k,

@@ -7,7 +7,12 @@ Tokens are estimated as characters / 4.
 import copy
 import json
 
-from src.mcp_server.server import _VERBATIM, TOOL_SPECS
+from src.mcp_server.server import (
+    _VERBATIM,
+    CANDIDATE_CHUNKS,
+    SEARCH_NOTE,
+    TOOL_SPECS,
+)
 from src.untrusted import seal
 
 
@@ -24,13 +29,31 @@ def _row(i, body=300):
     }
 
 
+def _envelope(rows):
+    """The search_email wire shape around ``rows``."""
+    return {
+        "results": rows,
+        "returned": len(rows),
+        "threads_in_sample": len(rows),
+        "candidate_chunks": CANDIDATE_CHUNKS,
+        "exhaustive": False,
+        "oldest_date": "2026-01-01",
+        "newest_date": "2026-12-01",
+        "note": SEARCH_NOTE,
+    }
+
+
 CASES = [
-    ("search k=10, 300-char snippets", "search_email", [_row(i) for i in range(10)]),
-    ("search k=10, 1500-char snippets", "search_email", [_row(i, 1500) for i in range(10)]),
+    ("search k=10, 300-char snippets", "search_email", _envelope([_row(i) for i in range(10)])),
+    (
+        "search k=10, 1500-char snippets",
+        "search_email",
+        _envelope([_row(i, 1500) for i in range(10)]),
+    ),
     (
         "search k=10, full 6k bodies",
         "search_email",
-        [{**_row(i, 0), "text": "y" * 6000} for i in range(10)],
+        _envelope([{**_row(i, 0), "text": "y" * 6000} for i in range(10)]),
     ),
     ("get_thread, one 24k thread", "get_thread", {**_row(1, 0), "text": "z" * 24000}),
     (
