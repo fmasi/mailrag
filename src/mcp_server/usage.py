@@ -88,12 +88,13 @@ def _result_size(result: Any) -> Optional[int]:
     """Number of rows a result carries, when that is a meaningful notion.
 
     Handles the two shapes the tools return: a bare list of rows, and a dict
-    wrapping its rows under ``matches``/``sources`` (grep_email, answer_question).
+    wrapping its rows under ``matches``/``sources`` (grep_email, answer_question), or
+    ``results`` (search_email).
     """
     if isinstance(result, list):
         return len(result)
     if isinstance(result, dict):
-        for key in ("matches", "sources"):
+        for key in ("matches", "sources", "results"):
             inner = result.get(key)
             if isinstance(inner, list):
                 return len(inner)

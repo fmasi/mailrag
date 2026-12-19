@@ -11,7 +11,7 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
-from src.mcp_server import server
+from src.mcp_server import server, usage
 from src.mcp_server.embedder_pool import get_shared_embedder
 
 
@@ -250,6 +250,34 @@ class TestSearchEmail(unittest.TestCase):
         rows = server.search_email("body", full=True, searcher=_FakeSearcher([thread]))
         self.assertEqual(rows[0]["text"], body)
         self.assertNotIn("snippet", rows[0])
+
+
+class TestSearchEnvelope(unittest.TestCase):
+    def _searcher(self, *dates):
+        threads = []
+        for i, date in enumerate(dates):
+            thread = _FakeThread(f"t{i}", "S", "body")
+            thread.emails = [mock.Mock(date=date, sender="a", to="b", message_id=f"<{i}>")]
+            threads.append(thread)
+        return _FakeSearcher(threads)
+
+    def test_says_it_is_a_sample_and_how_much_top_k_trimmed(self):
+        searcher = self._searcher("2026-03-02T10:00:00", "2026-12-07", "unknown")
+        out = server.search_envelope("q", top_k=2, searcher=searcher)
+        self.assertEqual((out["returned"], out["threads_in_sample"]), (2, 3))
+        self.assertIs(out["exhaustive"], False)
+        self.assertEqual(out["candidate_chunks"], 20)
+        self.assertEqual((out["oldest_date"], out["newest_date"]), ("2026-03-02", "2026-12-07"))
+        self.assertIn("grep_email", out["note"])
+
+    def test_no_hits_or_no_readable_date_gives_no_dates(self):
+        for searcher in (_FakeSearcher([]), self._searcher("unknown", "Tue, 1 Dec")):
+            out = server.search_envelope("q", searcher=searcher)
+            self.assertIsNone(out["oldest_date"])
+            self.assertIsNone(out["newest_date"])
+
+    def test_usage_log_counts_the_rows_inside_the_envelope(self):
+        self.assertEqual(usage._result_size({"results": [1, 2]}), 2)
 
 
 class TestGetThread(unittest.TestCase):
@@ -1171,7 +1199,7 @@ class TestServerRegistration(unittest.TestCase):
         # (content_blocks, structured_result) 2-tuple, so the old unpacking here
         # silently became "iterate the model's fields" — which is why the v1
         # form failed loudly on the upgrade rather than passing on wrong data.
-        rows = result.structured_content["result"]
+        rows = result.structured_content["result"]["results"]
         self.assertEqual(rows[0]["thread_id"], "t1")
         # The text content mirrors the same payload.
         self.assertIn("t1", result.content[0].text)
@@ -1321,7 +1349,7 @@ class TestServerRegistration(unittest.TestCase):
             bad, good = asyncio.run(run())
         self.assertTrue(bad.is_error)
         self.assertFalse(good.is_error)
-        self.assertEqual(good.structured_content["result"][0]["thread_id"], "t1")
+        self.assertEqual(good.structured_content["result"]["results"][0]["thread_id"], "t1")
 
 
 class TestCliWiring(unittest.TestCase):

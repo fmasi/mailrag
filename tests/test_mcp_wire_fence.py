@@ -62,14 +62,15 @@ class TestWireFence(unittest.TestCase):
 
     def test_search_email_fences_every_mail_field_with_this_calls_id(self):
         res = self._call("search_email", {"query": "x"})
-        row = res.structured_content["result"][0]
-        nonce = row["_untrusted"]["id"]
+        row = res.structured_content["result"]["results"][0]
+        envelope = res.structured_content["result"]
+        nonce = envelope["_untrusted"]["id"]
         self.assertEqual(row["thread_id"], "t1")  # ids stay verbatim
         self.assertEqual(row["message_ids"], ["<id1@example.com>"])
         _fenced_everywhere(self, str(res.structured_content), nonce)
         _fenced_everywhere(self, res.content[0].text, nonce)
         for key in ("subject", "snippet", "from", "to", "date", "attachment_names"):
-            self.assertIn(key, row["_untrusted"]["fields"])
+            self.assertIn(f"results.{key}", envelope["_untrusted"]["fields"])
 
     def test_fence_off_returns_plain_results(self):
         with mock.patch.dict("os.environ", {"MAILRAG_FENCE": "off"}):
@@ -77,7 +78,8 @@ class TestWireFence(unittest.TestCase):
             self.assertNotIn("UNTRUSTED-MAIL", ins)
             self.assertIn("ranked sample", ins)  # search guidance is not part of the fence
             res = self._call("search_email", {"query": "x"})
-        row = res.structured_content["result"][0]
+        row = res.structured_content["result"]["results"][0]
+        self.assertNotIn("_untrusted", res.structured_content["result"])
         self.assertNotIn("_untrusted", row)
         self.assertNotIn("UNTRUSTED-MAIL", str(res.structured_content))
 
@@ -85,7 +87,7 @@ class TestWireFence(unittest.TestCase):
         for value in ("", "on", "of", "offf", "true", "1"):
             with mock.patch.dict("os.environ", {"MAILRAG_FENCE": value}):
                 res = self._call("search_email", {"query": "x"})
-            self.assertIn("_untrusted", res.structured_content["result"][0], value)
+            self.assertIn("_untrusted", res.structured_content["result"], value)
 
     def test_full_text_and_get_thread_are_fenced_and_ids_differ_per_call(self):
         a = self._call("get_thread", {"thread_id": "t1"})
@@ -195,8 +197,8 @@ class TestWireFence(unittest.TestCase):
         from src.query import hybrid
 
         params = inspect.signature(hybrid.build_hybrid_searcher).parameters
-        self.assertEqual(params["dense_top_k"].default, 20)
-        self.assertEqual(params["sparse_top_k"].default, 20)
+        self.assertEqual(params["dense_top_k"].default, server.CANDIDATE_CHUNKS)
+        self.assertEqual(params["sparse_top_k"].default, server.CANDIDATE_CHUNKS)
 
     def test_search_tools_say_they_are_not_exhaustive(self):
         tools = {t.name: t for t in asyncio.run(server.build_server().list_tools())}
