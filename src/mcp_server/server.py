@@ -359,7 +359,7 @@ SEARCH_NOTE = (
     "Ranked sample, not a complete list: a thread missing here may still exist. "
     "Use grep_email for an exact name, number or address."
 )
-_ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def _thread_meta(ctx, store=None) -> Dict[str, Any]:

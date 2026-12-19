@@ -24,6 +24,8 @@ def _row(i, body=300):
         "from": "Alice Example <alice@example.com>",
         "to": "bob@example.com",
         "date": f"2024-05-0{i % 9 + 1}",
+        "last_date": f"2024-06-0{i % 9 + 1}",
+        "attachment_names": ["invoice-4411.pdf"],
         "score": 0.42,
         "snippet": "x" * body,
     }
