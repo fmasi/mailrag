@@ -69,22 +69,34 @@ def make_nim_reranker(
     return NVIDIARerank(model=model, base_url=base_url, api_key=key, top_n=top_n)
 
 
-def date_range_filter(since: Optional[str], before: Optional[str]):
-    """A Qdrant filter on the chunk's ``date``: ``since`` inclusive, ``before`` exclusive.
+# How many chunks a date-filtered search fetches before judging attachment chunks.
+FILTERED_FETCH = 200
 
-    Works on the existing keyword-indexed field (Qdrant parses the string), so no
-    collection needs re-indexing. A date without an offset counts as UTC, and a
-    chunk dated "unknown" never matches.
+
+def _date_condition(since: Optional[str], before: Optional[str]):
+    from qdrant_client import models
+
+    return models.FieldCondition(
+        key="date", range=models.DatetimeRange(gte=since or None, lt=before or None)
+    )
+
+
+def date_range_filter(since: Optional[str], before: Optional[str]):
+    """Chunks dated in the window (``since`` inclusive, ``before`` exclusive) or undated.
+
+    Works on the existing keyword-indexed ``date`` field (Qdrant parses the string),
+    so no collection needs re-indexing. A date without an offset counts as UTC, and
+    one dated "unknown" never matches. Attachment chunks have no ``date`` at all;
+    :class:`HybridSearcher` judges those by their parent email.
     """
     if not since and not before:
         return None
     from qdrant_client import models
 
     return models.Filter(
-        must=[
-            models.FieldCondition(
-                key="date", range=models.DatetimeRange(gte=since or None, lt=before or None)
-            )
+        should=[
+            _date_condition(since, before),
+            models.IsEmptyCondition(is_empty=models.PayloadField(key="date")),
         ]
     )
 
@@ -93,10 +105,18 @@ class HybridSearcher:
     """Runs the retriever, then (optionally) the reranker postprocessor."""
 
     def __init__(
-        self, retriever, reranker=None, *, client=None, collection=None, make_retriever=None
+        self,
+        retriever,
+        reranker=None,
+        *,
+        client=None,
+        collection=None,
+        make_retriever=None,
+        default_pool=20,
     ):
         self._retriever = retriever
         self._make_retriever = make_retriever
+        self._default_pool = default_pool
         self._reranker = reranker
         self._client = client
         self._collection = collection
@@ -110,15 +130,64 @@ class HybridSearcher:
         before: Optional[str] = None,
     ) -> List:
         """Retrieve chunks. ``pool``, ``since`` and ``before`` apply to this call only."""
-        retriever = self._retriever
-        if pool is not None or since or before:
-            if self._make_retriever is None:
-                raise ValueError("this searcher cannot change its pool or filter by date")
-            retriever = self._make_retriever(pool, date_range_filter(since, before))
-        nodes = retriever.retrieve(query)
+        dated = bool(since or before)
+        if (pool is not None or dated) and self._make_retriever is None:
+            raise ValueError("this searcher cannot change its pool or filter by date")
+        if dated:
+            # Attachment chunks carry no date of their own, so the filter lets every
+            # undated chunk through and the parent email's date decides below. Fetch
+            # wide first: the ones dropped must not eat the pool.
+            wanted = pool or self._default_pool
+            retriever = self._make_retriever(
+                max(wanted, FILTERED_FETCH), date_range_filter(since, before)
+            )
+            nodes = self._within_parent_dates(retriever.retrieve(query), since, before)[:wanted]
+        elif pool is not None:
+            nodes = self._make_retriever(pool).retrieve(query)
+        else:
+            nodes = self._retriever.retrieve(query)
         if self._reranker is not None:
             nodes = self._reranker.postprocess_nodes(nodes, query_str=query)
         return nodes
+
+    def _within_parent_dates(self, nodes: List, since, before) -> List:
+        """Drop undated chunks whose parent email is not dated within the window."""
+        parents = {
+            n.node.metadata.get("parent_message_id")
+            for n in nodes
+            if not n.node.metadata.get("date")
+        }
+        parents.discard(None)
+        in_window = set()
+        if parents:
+            from qdrant_client import models
+
+            wanted = models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="message_id", match=models.MatchAny(any=sorted(parents))
+                    ),
+                    _date_condition(since, before),
+                ]
+            )
+            offset = None
+            while True:
+                points, offset = self._client.scroll(
+                    self._collection,
+                    scroll_filter=wanted,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=["message_id"],
+                    with_vectors=False,
+                )
+                in_window.update(p.payload.get("message_id") for p in points)
+                if offset is None:
+                    break
+        return [
+            n
+            for n in nodes
+            if n.node.metadata.get("date") or n.node.metadata.get("parent_message_id") in in_window
+        ]
 
     def search_threads(self, query: str, **search_options) -> List[ThreadContext]:
         """Search, then expand the hits into attributed ThreadContexts."""
@@ -224,6 +293,7 @@ def build_hybrid_searcher(
         client=client,
         collection=collection,
         make_retriever=make_retriever,
+        default_pool=dense_top_k,
     )
 
 

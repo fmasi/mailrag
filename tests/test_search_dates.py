@@ -71,6 +71,28 @@ class TestDateFilteredRetrieval(unittest.TestCase):
         self.assertEqual(searcher.search("body", since="2027-01-01"), [])
         self.assertEqual(len(searcher.search("body")), len(DATES))
 
+    def test_attachment_chunks_are_judged_by_their_parent_email(self):
+        client = _client()  # they have no date of their own
+        client.upsert(
+            "c",
+            [
+                models.PointStruct(
+                    id=100 + i,
+                    vector={
+                        DENSE_VECTOR_NAME: [1.0, 1.0, 1.0, 1.0],
+                        SPARSE_VECTOR_NAME: models.SparseVector(indices=[1], values=[1.0]),
+                    },
+                    payload={"text": "file", "thread_id": f"t{i}", "parent_message_id": parent},
+                )
+                for i, parent in enumerate(["<0>", "<3>", "<nobody>"])
+            ],
+        )
+        searcher = build_hybrid_searcher("c", client=client, embedder=_Embedder())
+        hits = searcher.search("body", since="2026-12-07")
+        files = [n.node.metadata for n in hits if n.node.metadata.get("parent_message_id")]
+        self.assertEqual([m["parent_message_id"] for m in files], ["<3>"])
+        self.assertEqual(len(hits), 3)
+
     def test_pool_bounds_one_call(self):
         self.assertEqual(len(self._dates(pool=2)), 2)
 

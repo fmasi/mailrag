@@ -102,8 +102,8 @@ even with `MAILRAG_FENCE=off`.
     snippet. The opt-in escape hatch when you genuinely need the whole body.
   - `since`, `before` (str, optional) — `YYYY-MM-DD`, UTC; `since` is inclusive and
     `before` exclusive. They filter the passages searched: a thread matches when a
-    matching passage is in range, and is returned whole. Mail with no date never
-    matches. The filter runs on the existing `date` field, so nothing is re-indexed.
+    matching passage is in range, and is returned whole. Text from an attachment
+    counts as dated like the email that carried it. Mail with no date never matches. The filter runs on the existing `date` field, so nothing is re-indexed.
   - `offset` (int, default 0) — threads to skip. Pass the previous `next_offset`.
 - **Returns:** `{results, returned, threads_in_sample, candidate_chunks, offset, next_offset, exhaustive, oldest_date, newest_date, note}`.
   `results` holds up to `top_k` **bounded** rows
