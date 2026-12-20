@@ -44,6 +44,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from datetime import date
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.attachments.location import (  # noqa: F401 — re-exported: the public names live here
@@ -355,11 +356,34 @@ def _attachment_names(ctx, store=None) -> Optional[List[str]]:
 
 # The pool build_hybrid_searcher retrieves before grouping into threads (pinned by a test).
 CANDIDATE_CHUNKS = 20
+# The pool used once a caller asks for more threads than the first sample holds.
+MAX_CANDIDATE_CHUNKS = 200
+DEFAULT_SEARCH_TOP_K = 5
+# Threads one call can return, so the output stays bounded now the pool can widen.
+HARD_SEARCH_TOP_K = 50
 SEARCH_NOTE = (
     "Ranked sample, not a complete list: a thread missing here may still exist. "
     "Use grep_email for an exact name, number or address."
 )
 _ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _date_window(since: Optional[str], before: Optional[str]) -> Dict[str, str]:
+    """Validate the date bounds; return the ones given, as search keyword arguments."""
+    window = {}
+    for name, value in (("since", since), ("before", before)):
+        if value is None or value == "":
+            continue
+        try:
+            if not _ISO_DAY.fullmatch(value):
+                raise ValueError
+            date.fromisoformat(value)
+        except ValueError:
+            raise ValueError(f"{name} must be a date as YYYY-MM-DD, got {value!r}") from None
+        window[name] = value
+    if len(window) == 2 and window["since"] >= window["before"]:
+        raise ValueError("since must be earlier than before (before is exclusive)")
+    return window
 
 
 def _thread_meta(ctx, store=None) -> Dict[str, Any]:
@@ -480,8 +504,11 @@ def _search(
     max_chars: int = DEFAULT_SEARCH_MAX_CHARS,
     full: bool = False,
     *,
+    since: Optional[str] = None,
+    before: Optional[str] = None,
+    offset: int = 0,
     searcher=None,
-) -> Tuple[List[Dict[str, Any]], int]:
+) -> Tuple[List[Dict[str, Any]], int, int]:
     """The rows of :func:`search_envelope`: threads most relevant to ``query``.
 
     Runs retrieval (``mode``: ``hybrid``/``dense``/``sparse``) and expands the hits
@@ -507,6 +534,10 @@ def _search(
     if max_chars < 1:
         raise ValueError("max_chars must be >= 1")
     max_chars = min(max_chars, HARD_SEARCH_MAX_CHARS)
+    top_k = min(top_k, HARD_SEARCH_TOP_K)
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    dates = _date_window(since, before)
     searcher = searcher or get_searcher(collection, mode=mode)
     # Resolve once so the attachment lookup is scoped to the SAME corpus that
     # was searched, never to whatever the server's default happens to be.
@@ -517,15 +548,29 @@ def _search(
         # Search must still work without a resolvable collection; it just cannot
         # scope an attachment lookup, so it will report no attachment names.
         resolved_collection = collection
-    contexts = searcher.search_threads(query)
+    pool = CANDIDATE_CHUNKS
+    # A default search is one retrieval; only paging or a larger top_k asks for more.
+    if not offset and top_k <= DEFAULT_SEARCH_TOP_K:
+        contexts = list(searcher.search_threads(query, **dates))
+        page, in_sample = contexts[:top_k], len(contexts)
+    else:
+        ids = searcher.search_thread_ids(query, **dates)
+        if offset + top_k > len(ids):
+            # Past the first sample: append what a wider pool adds. The first sample
+            # keeps its order in front, so pages never overlap or skip.
+            pool = MAX_CANDIDATE_CHUNKS
+            wider = searcher.search_thread_ids(query, pool=pool, **dates)
+            seen = set(ids)
+            ids += [t for t in wider if t not in seen]
+        # Assemble only the page: a wide sample can hold hundreds of threads.
+        page, in_sample = searcher.threads_by_ids(ids[offset : offset + top_k]), len(ids)
     # One store handle for the whole result set: attachment names are a per-hit
     # lookup, and opening a connection per row would make a 5-hit search pay for
     # five of them.
     with _attachment_store(resolved_collection) as store:
         if full:
             rows = [
-                _thread_to_full_dict(c, store=store, collection=resolved_collection)
-                for c in contexts[:top_k]
+                _thread_to_full_dict(c, store=store, collection=resolved_collection) for c in page
             ]
         else:
             rows = [
@@ -536,9 +581,9 @@ def _search(
                     store=store,
                     collection=resolved_collection,
                 )
-                for c in contexts[:top_k]
+                for c in page
             ]
-    return rows, len(contexts)
+    return rows, in_sample, pool
 
 
 def search_email(
@@ -549,10 +594,25 @@ def search_email(
     max_chars: int = DEFAULT_SEARCH_MAX_CHARS,
     full: bool = False,
     *,
+    since: Optional[str] = None,
+    before: Optional[str] = None,
+    offset: int = 0,
     searcher=None,
 ) -> List[Dict[str, Any]]:
     """The result rows alone; the MCP tool returns :func:`search_envelope`."""
-    return _search(query, collection, top_k, mode, max_chars, full, searcher=searcher)[0]
+    rows, _, _ = _search(
+        query,
+        collection,
+        top_k,
+        mode,
+        max_chars,
+        full,
+        since=since,
+        before=before,
+        offset=offset,
+        searcher=searcher,
+    )
+    return rows
 
 
 def _day(value: Any) -> Optional[str]:
@@ -569,22 +629,40 @@ def search_envelope(
     max_chars: int = DEFAULT_SEARCH_MAX_CHARS,
     full: bool = False,
     *,
+    since: Optional[str] = None,
+    before: Optional[str] = None,
+    offset: int = 0,
     searcher=None,
 ) -> Dict[str, Any]:
     """Search, and say how partial the answer is.
 
-    ``{results, returned, threads_in_sample, candidate_chunks, exhaustive,
-    oldest_date, newest_date, note}``. ``threads_in_sample`` above ``returned``
+    ``{results, returned, threads_in_sample, candidate_chunks, offset, next_offset,
+    exhaustive, oldest_date, newest_date, note}``. ``threads_in_sample`` above ``returned``
     means ``top_k`` trimmed threads off. ``exhaustive`` is always false. The dates
     span the returned rows only and are None when no row has a readable date.
     """
-    rows, in_sample = _search(query, collection, top_k, mode, max_chars, full, searcher=searcher)
+    rows, in_sample, pool = _search(
+        query,
+        collection,
+        top_k,
+        mode,
+        max_chars,
+        full,
+        since=since,
+        before=before,
+        offset=offset,
+        searcher=searcher,
+    )
+    end = offset + len(rows)
+    more = bool(rows) and (end < in_sample or pool < MAX_CANDIDATE_CHUNKS)
     days = [d for r in rows for d in (_day(r.get("date")), _day(r.get("last_date"))) if d]
     return {
         "results": rows,
         "returned": len(rows),
         "threads_in_sample": in_sample,
-        "candidate_chunks": CANDIDATE_CHUNKS,
+        "candidate_chunks": pool,
+        "offset": offset,
+        "next_offset": end if more else None,
         "exhaustive": False,
         "oldest_date": min(days, default=None),
         "newest_date": max(days, default=None),
@@ -720,6 +798,8 @@ def answer_question(
     k: int = 3,
     mode: str = "hybrid",
     *,
+    since: Optional[str] = None,
+    before: Optional[str] = None,
     searcher=None,
     healthcheck: bool = True,
 ) -> Dict[str, Any]:
@@ -754,11 +834,12 @@ def answer_question(
         raise ValueError("k must be >= 1")
     if mode not in VALID_MODES:
         raise ValueError(f"mode must be one of {VALID_MODES}, got {mode!r}")
+    dates = _date_window(since, before)
     searcher = searcher or get_searcher(collection, mode=mode)
     # Materialise once: the SAME list feeds the answer and the sources, so the
     # two can never diverge (e.g. a generator consumed by answer_from_threads
     # before sources is computed).
-    contexts = list(searcher.search_threads(query))
+    contexts = list(searcher.search_threads(query, **dates))
     # The LLM slot covers only the LLM work, not retrieval (which may load the
     # embedder), so a cold search never holds up another session's answer.
     with hold(LLM_SLOTS):
@@ -1108,11 +1189,12 @@ _META = {
 }
 SEARCH_GUIDANCE = (
     "search_email returns a ranked sample, not a complete list: it looks at the best 20 matching "
-    "passages, so a broad query returns only a few of the many threads that match, and not "
+    "passages (up to 200 when you ask for more than that sample holds, with top_k or offset), so a broad query returns only a few of the many threads that match, and not "
     "necessarily the newest. Not finding a thread in the results is not evidence that it does not "
     "exist. To find mail about a person, product or topic, include names, dates and specifics in "
-    "the query, and run several narrower searches. To find an exact word, name, number or address, "
-    "use grep_email (it reads the raw mail and says when its scan was cut short). The dates in the results show what the sample happened to include, not a time window."
+    "the query, and run several narrower searches. When you know roughly when, pass since and before "
+    "(YYYY-MM-DD). To find an exact word, name, number or address, "
+    "use grep_email (it reads the raw mail and says when its scan was cut short). Without since/before, the dates in the results show what the sample happened to include, not a time window."
 )
 
 
@@ -1223,35 +1305,42 @@ def build_server(default_collection: Optional[str] = None):
         mode: str = "hybrid",
         max_chars: int = DEFAULT_SEARCH_MAX_CHARS,
         full: bool = False,
+        since: Optional[str] = None,
+        before: Optional[str] = None,
+        offset: int = 0,
     ) -> Dict[str, Any]:
         """Search the indexed email corpus; return the best-matching threads (bounded).
 
         THIS IS A RANKED SAMPLE, NOT AN EXHAUSTIVE LIST. Retrieval takes the 20 best
         matching passages and groups them into threads, so a broad query ("Claudette")
-        returns a handful of the matching threads, ranked by relevance and not by date,
-        and ``top_k`` only trims that sample (raising it does not find more). Not seeing
-        a thread here does not mean it is absent. Query with specifics (names, dates,
-        subject words) and repeat with narrower queries; for an exact name, number or
-        address use ``grep_email``. The ``date`` fields show what the sample happened to include,
-        not a time window.
+        returns a handful of the matching threads, ranked by relevance and not by date.
+        Asking for more than those (``top_k``, or ``offset`` with ``next_offset``) adds
+        threads from a pool of up to 200 passages, and no further. Not seeing a thread
+        here does not mean it is absent. Query with specifics (names, subject words),
+        narrow by time with ``since``/``before``, and repeat with narrower queries; for
+        an exact name, number or address use ``grep_email``.
 
         Each hit is a compact ``snippet`` window around the match plus metadata
         (subject, date, from, to, message-ids, attachment names) — NOT the full
         thread body. Use ``get_thread`` or ``full=True`` for the whole text.
 
-        Returns ``{results, returned, threads_in_sample, candidate_chunks,
-        exhaustive, oldest_date, newest_date, note}``; the hits are in ``results``.
-        ``threads_in_sample`` above ``returned`` means a larger ``top_k`` would show more
-        of the same sample. ``exhaustive`` is always false.
+        Returns ``{results, returned, threads_in_sample, candidate_chunks, offset,
+        next_offset, exhaustive, oldest_date, newest_date, note}``; the hits are in
+        ``results``. To see more, call again with ``offset=next_offset`` (None when
+        this sample has no more; a next page can still turn out empty).
+        ``exhaustive`` is always false.
 
         Args:
             query: Natural-language search query.
             collection: Corpus to search (default: server-resolved collection).
-            top_k: Maximum number of threads to return from the sample (default 5; the
-                sample itself is at most 20 passages, so large values add little).
+            top_k: Maximum number of threads to return (default 5, at most 50).
             mode: Retrieval leg — ``hybrid`` (default), ``dense`` or ``sparse``.
             max_chars: Snippet window size per hit (default 500, hard cap 4000).
             full: Return the full thread text instead of a snippet (default False).
+            since: Only mail dated on or after this day (YYYY-MM-DD, UTC).
+            before: Only mail dated before this day (YYYY-MM-DD, UTC). A thread matches
+                when a matching passage is in the range; the thread is returned whole.
+            offset: Threads to skip, to page through the sample (default 0).
         """
         return search_envelope(
             query,
@@ -1260,6 +1349,9 @@ def build_server(default_collection: Optional[str] = None):
             mode=mode,
             max_chars=max_chars,
             full=full,
+            since=since,
+            before=before,
+            offset=offset,
         )
 
     @server.tool(name="get_thread")
@@ -1355,6 +1447,8 @@ def build_server(default_collection: Optional[str] = None):
         query: str,
         collection: Optional[str] = None,
         k: int = 3,
+        since: Optional[str] = None,
+        before: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Answer a question using a grounded RAG answer over the email corpus.
 
@@ -1362,8 +1456,10 @@ def build_server(default_collection: Optional[str] = None):
             query: The question to answer.
             collection: Corpus to answer from (default: server-resolved collection).
             k: Number of retrieved threads to ground the answer on (default 3).
+            since: Only use mail dated on or after this day (YYYY-MM-DD, UTC).
+            before: Only use mail dated before this day (YYYY-MM-DD, UTC).
         """
-        return answer_question(query, collection=collection, k=k)
+        return answer_question(query, collection=collection, k=k, since=since, before=before)
 
     @server.tool(name="list_attachments")
     @scoped

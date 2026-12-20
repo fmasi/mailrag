@@ -38,6 +38,8 @@ def _envelope(rows):
         "returned": len(rows),
         "threads_in_sample": len(rows),
         "candidate_chunks": CANDIDATE_CHUNKS,
+        "offset": 0,
+        "next_offset": len(rows),
         "exhaustive": False,
         "oldest_date": "2026-01-01",
         "newest_date": "2026-12-01",

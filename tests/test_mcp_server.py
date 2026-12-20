@@ -1163,7 +1163,17 @@ class TestServerRegistration(unittest.TestCase):
         self.assertEqual(set(by_name["list_collections"].input_schema.get("properties", {})), set())
         self.assertEqual(
             set(by_name["search_email"].input_schema["properties"]),
-            {"query", "collection", "top_k", "mode", "max_chars", "full"},
+            {
+                "query",
+                "collection",
+                "top_k",
+                "mode",
+                "max_chars",
+                "full",
+                "since",
+                "before",
+                "offset",
+            },
         )
         self.assertEqual(
             set(by_name["get_thread"].input_schema["properties"]),
@@ -1177,7 +1187,7 @@ class TestServerRegistration(unittest.TestCase):
         )
         self.assertEqual(
             set(by_name["answer_question"].input_schema["properties"]),
-            {"query", "collection", "k"},
+            {"query", "collection", "k", "since", "before"},
         )
         self.assertEqual(
             set(by_name["list_attachments"].input_schema["properties"]),

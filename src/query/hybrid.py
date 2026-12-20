@@ -8,7 +8,7 @@ RRF callback (src/query/fusion.py). FlagEmbedding/reranker imports are lazy so t
 module imports cleanly in the unit-test env.
 """
 
-from typing import List, Optional
+from typing import List, Optional, Set
 
 from llama_index.core import VectorStoreIndex
 from llama_index.vector_stores.qdrant import QdrantVectorStore
@@ -19,7 +19,12 @@ from src.query.bge_m3_embedding import (
 )
 from src.query.fusion import reciprocal_rank_fusion
 from src.query.summary_rerank import make_summary_reranker
-from src.query.thread_expand import ThreadContext, assemble_threads, build_thread_contexts
+from src.query.thread_expand import (
+    ThreadContext,
+    assemble_threads,
+    build_thread_contexts,
+    extract_thread_ids,
+)
 
 DENSE_VECTOR_NAME = "dense"
 SPARSE_VECTOR_NAME = "sparse"
@@ -69,27 +74,140 @@ def make_nim_reranker(
     return NVIDIARerank(model=model, base_url=base_url, api_key=key, top_n=top_n)
 
 
+# How many chunks a date-filtered search fetches before judging attachment chunks.
+FILTERED_FETCH = 200
+
+
+def _date_condition(since: Optional[str], before: Optional[str]):
+    from qdrant_client import models
+
+    return models.FieldCondition(
+        key="date", range=models.DatetimeRange(gte=since or None, lt=before or None)
+    )
+
+
+def date_range_filter(since: Optional[str], before: Optional[str]):
+    """Chunks dated in the window (``since`` inclusive, ``before`` exclusive) or undated.
+
+    Works on the existing keyword-indexed ``date`` field (Qdrant parses the string),
+    so no collection needs re-indexing. A date without an offset counts as UTC, and
+    one dated "unknown" never matches. Attachment chunks have no ``date`` at all;
+    :class:`HybridSearcher` judges those by their parent email.
+    """
+    if not since and not before:
+        return None
+    from qdrant_client import models
+
+    return models.Filter(
+        should=[
+            _date_condition(since, before),
+            models.IsEmptyCondition(is_empty=models.PayloadField(key="date")),
+        ]
+    )
+
+
 class HybridSearcher:
     """Runs the retriever, then (optionally) the reranker postprocessor."""
 
-    def __init__(self, retriever, reranker=None, *, client=None, collection=None):
+    def __init__(
+        self,
+        retriever,
+        reranker=None,
+        *,
+        client=None,
+        collection=None,
+        make_retriever=None,
+        default_pool=20,
+    ):
         self._retriever = retriever
+        self._make_retriever = make_retriever
+        self._default_pool = default_pool
         self._reranker = reranker
         self._client = client
         self._collection = collection
 
-    def search(self, query: str) -> List:
-        nodes = self._retriever.retrieve(query)
+    def search(
+        self,
+        query: str,
+        *,
+        pool: Optional[int] = None,
+        since: Optional[str] = None,
+        before: Optional[str] = None,
+    ) -> List:
+        """Retrieve chunks. ``pool``, ``since`` and ``before`` apply to this call only."""
+        dated = bool(since or before)
+        if (pool is not None or dated) and self._make_retriever is None:
+            raise ValueError("this searcher cannot change its pool or filter by date")
+        if dated:
+            # Attachment chunks carry no date of their own, so the filter lets every
+            # undated chunk through and the parent email's date decides below. Fetch
+            # wide first: the ones dropped must not eat the pool.
+            wanted = pool or self._default_pool
+            retriever = self._make_retriever(
+                max(wanted, FILTERED_FETCH), date_range_filter(since, before)
+            )
+            nodes = self._within_email_dates(retriever.retrieve(query), since, before)[:wanted]
+        elif pool is not None:
+            nodes = self._make_retriever(pool).retrieve(query)
+        else:
+            nodes = self._retriever.retrieve(query)
         if self._reranker is not None:
             nodes = self._reranker.postprocess_nodes(nodes, query_str=query)
         return nodes
 
-    def search_threads(self, query: str) -> List[ThreadContext]:
+    def _within_email_dates(self, nodes: List, since, before) -> List:
+        """Drop undated chunks whose own email is not dated within the window."""
+        parents = {
+            n.node.metadata.get("message_key") for n in nodes if not n.node.metadata.get("date")
+        }
+        parents.discard(None)
+        in_window: Set[str] = set()
+        if parents:
+            from qdrant_client import models
+
+            wanted = models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="message_key", match=models.MatchAny(any=sorted(parents))
+                    ),
+                    _date_condition(since, before),
+                ]
+            )
+            offset = None
+            while True:
+                points, offset = self._client.scroll(
+                    self._collection,
+                    scroll_filter=wanted,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=["message_key"],
+                    with_vectors=False,
+                )
+                in_window.update(p.payload.get("message_key") for p in points)
+                if offset is None:
+                    break
+        return [
+            n
+            for n in nodes
+            if n.node.metadata.get("date") or n.node.metadata.get("message_key") in in_window
+        ]
+
+    def search_threads(self, query: str, **search_options) -> List[ThreadContext]:
         """Search, then expand the hits into attributed ThreadContexts."""
         if self._client is None or self._collection is None:
             raise ValueError("search_threads requires a Qdrant client and collection")
-        nodes = self.search(query)
+        nodes = self.search(query, **search_options)
         return assemble_threads(nodes, self._client, self._collection)
+
+    def search_thread_ids(self, query: str, **search_options) -> List[str]:
+        """The hits' thread ids in rank order, without assembling any thread."""
+        return extract_thread_ids(self.search(query, **search_options))
+
+    def threads_by_ids(self, thread_ids: List[str]) -> List[ThreadContext]:
+        """Assemble exactly these threads, in this order (a key lookup, not a search)."""
+        if self._client is None or self._collection is None:
+            raise ValueError("threads_by_ids requires a Qdrant client and collection")
+        return build_thread_contexts(self._client, self._collection, list(thread_ids))
 
     def thread_by_id(self, thread_id: str) -> Optional[ThreadContext]:
         """Fetch one thread by exact id, or ``None`` if it is not in the corpus.
@@ -161,12 +279,20 @@ def build_hybrid_searcher(
         vector_store, embed_model=BgeM3LlamaIndexEmbedding(embedder=embedder)
     )
     query_mode = {"hybrid": "hybrid", "sparse": "sparse"}.get(mode, "default")
-    # sparse_top_k is forwarded in both modes; LlamaIndex ignores it in "default" (dense) mode.
-    retriever = index.as_retriever(
-        vector_store_query_mode=query_mode,
-        similarity_top_k=dense_top_k,
-        sparse_top_k=sparse_top_k,
-    )
+
+    def make_retriever(pool: Optional[int] = None, qdrant_filter=None):
+        # sparse_top_k is forwarded in both modes; LlamaIndex ignores it in "default" (dense) mode.
+        extra = {}
+        if qdrant_filter is not None:
+            extra["vector_store_kwargs"] = {"qdrant_filters": qdrant_filter}
+        return index.as_retriever(
+            vector_store_query_mode=query_mode,
+            similarity_top_k=pool or dense_top_k,
+            sparse_top_k=pool or sparse_top_k,
+            **extra,
+        )
+
+    retriever = make_retriever()
     # An explicitly injected reranker (e.g. the NIM reranker) wins over the flags,
     # so a benchmark can hold ONE reranker constant across arms.
     if reranker is None:
@@ -174,7 +300,14 @@ def build_hybrid_searcher(
             reranker = make_summary_reranker(top_n=top_n)
         elif rerank:
             reranker = _make_reranker(top_n=top_n)
-    return HybridSearcher(retriever, reranker, client=client, collection=collection)
+    return HybridSearcher(
+        retriever,
+        reranker,
+        client=client,
+        collection=collection,
+        make_retriever=make_retriever,
+        default_pool=dense_top_k,
+    )
 
 
 def build_dense_searcher(
