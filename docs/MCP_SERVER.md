@@ -73,7 +73,7 @@ Discover the indexed corpora on the configured Qdrant instance.
 ]
 ```
 
-### `search_email(query, collection=None, top_k=5, mode="hybrid", max_chars=500, full=False)`
+### `search_email(query, collection=None, top_k=5, mode="hybrid", max_chars=500, full=False, since=None, before=None, offset=0)`
 
 Retrieve the email **threads** most relevant to `query`. No LLM call — cheap raw
 material for the agent to reason over itself. **Output is bounded** (issue #84):
@@ -81,9 +81,10 @@ each hit is a snippet window centred on the query match plus metadata, never the
 full thread body.
 
 **It is a ranked sample, not a complete list.** Retrieval takes the 20 best matching
-passages (a fixed pool) and groups them into threads, ordered by relevance, not by
+passages and groups them into threads, ordered by relevance, not by
 date. A broad query such as a first name returns a handful of the threads that match,
-and raising `top_k` shows at most `threads_in_sample` threads: it never widens the sample. Failing to find a thread is not evidence
+and asking for more than that sample holds (`top_k` above 5, or `offset`) adds threads from a
+wider pool of up to 200 passages, after the first ones. Failing to find a thread is not evidence
 it is absent. Put names, dates and subject words in the query, run several narrower
 searches, and use `grep_email` for an exact name, number or address (it scans the raw
 mail and reports `complete`). The server's `instructions` say this once per session,
@@ -99,17 +100,22 @@ even with `MAILRAG_FENCE=off`.
     cap of **4000** so a single call can never emit an unbounded payload.
   - `full` (bool, default `false`) — return the full thread `text` instead of a
     snippet. The opt-in escape hatch when you genuinely need the whole body.
-- **Returns:** `{results, returned, threads_in_sample, candidate_chunks, exhaustive, oldest_date, newest_date, note}`.
+  - `since`, `before` (str, optional) — `YYYY-MM-DD`, UTC; `since` is inclusive and
+    `before` exclusive. They filter the passages searched: a thread matches when a
+    matching passage is in range, and is returned whole. Mail with no date never
+    matches. The filter runs on the existing `date` field, so nothing is re-indexed.
+  - `offset` (int, default 0) — threads to skip. Pass the previous `next_offset`.
+- **Returns:** `{results, returned, threads_in_sample, candidate_chunks, offset, next_offset, exhaustive, oldest_date, newest_date, note}`.
   `results` holds up to `top_k` **bounded** rows
   `{thread_id, subject, num_emails, snippet, collection, date, last_date, from, to, message_ids, attachment_names}`.
   With `full=true`, `snippet` is replaced by `text` (the whole thread), and
   `collection` names the corpus that answered.
-  `threads_in_sample` above `returned` means a larger `top_k` would show more of the
-  same sample. `candidate_chunks` is the size of the passage pool (20), and
+  `next_offset` is `null` when this sample has nothing further. `candidate_chunks` is
+  the passage pool used (20, or 200 once you ask past the first sample), and
   `exhaustive` is always `false`. `oldest_date` and `newest_date` (`YYYY-MM-DD`) span
   the returned rows only, not the corpus, and are `null` when no row has a readable date.
-- **Errors:** `ValueError` on a blank `query`, `top_k < 1`, `max_chars < 1`, an
-  unknown `mode`, or an unconfigured corpus.
+- **Errors:** `ValueError` on a blank `query`, `top_k < 1`, `max_chars < 1`,
+  `offset < 0`, a malformed or empty date range, an unknown `mode`, or an unconfigured corpus.
 
 ```jsonc
 // search_email("invoice from acme in march", collection="work-rag", top_k=1)
@@ -120,7 +126,8 @@ even with `MAILRAG_FENCE=off`.
       "date": "2026-03-02T09:14:00+00:00", "from": "billing@acme.com",
       "to": "you@co.com", "message_ids": ["m-01", "m-02"], "attachment_names": [] }
   ],
-  "returned": 1, "threads_in_sample": 7, "candidate_chunks": 20, "exhaustive": false,
+  "returned": 1, "threads_in_sample": 7, "candidate_chunks": 20,
+  "offset": 0, "next_offset": 1, "exhaustive": false,
   "oldest_date": "2026-03-02", "newest_date": "2026-03-02",
   "note": "Ranked sample, not a complete list: a thread missing here may still exist. …" }
 ```
@@ -249,7 +256,9 @@ its one blind spot is base64/quoted-printable bodies, which is exactly what
 > `get_attachment` to read inside those. Attachment text is indexed for
 > `search_email` instead (issue #80).
 
-### `answer_question(query, collection=None, k=3)`
+### `answer_question(query, collection=None, k=3, since=None, before=None)`
+
+`since` and `before` narrow retrieval as they do for `search_email`.
 
 The full RAG answer path: retrieve threads, then ground a single-LLM-call answer
 over the top-`k`. Before the LLM call it runs a **healthcheck** on the
@@ -429,7 +438,7 @@ Only the MCP tool layer does this. The CLI and the Python functions return plain
 
 This is a label, not a shield. It helps a model keep data apart from instructions and gives tests an invariant to check. It does not stop a persuasive message that never touches the markers, and a weak model may ignore it. If your agent can send mail, run commands or fetch URLs, keep those behind permission prompts in any session that reads mail, and do not auto-approve them. Mailrag does not claim to prevent prompt injection.
 
-**Cost and the benchmark switch.** The markers are a fixed cost per fenced field (about 85 characters), so about 620 characters (~155 tokens) for a search row with one attachment. `grep_email` rows carry only those, under one `_untrusted` key for the result, as `search_email` rows do; `get_thread` adds about 100 characters for its key. On synthetic rows (measured 2026-12-19, `chars/4` as the token estimate): `search_email` k=10 with 300-character snippets +6.3k characters (+96%, ~+1.6k tokens); with full 6k bodies +10%; `get_thread` +3%; `grep_email` with 50 matches +29.2k characters (+160%, ~+7.3k tokens). The fence runs after retrieval, so it cannot change which mail is found or the ranking, and the added time is microseconds. It does add to what the agent reads. For retrieval and speed benchmarks, set `MAILRAG_FENCE=off` on the server to return plain results with no `_untrusted` key and no fence paragraph in the `instructions` (the search guidance stays). It is on unless the value is explicitly `off`, `0`, `false` or `no`, and it is for benchmark runs on synthetic or public mail only: never leave it off in a session that reads real mail.
+**Cost and the benchmark switch.** The markers are a fixed cost per fenced field (about 85 characters), so about 620 characters (~155 tokens) for a search row with one attachment. `grep_email` rows carry only those, under one `_untrusted` key for the result, as `search_email` rows do; `get_thread` adds about 100 characters for its key. On synthetic rows (measured 2026-12-20, `chars/4` as the token estimate): `search_email` k=10 with 300-character snippets +6.3k characters (+95%, ~+1.6k tokens); with full 6k bodies +10%; `get_thread` +3%; `grep_email` with 50 matches +29.2k characters (+160%, ~+7.3k tokens). The fence runs after retrieval, so it cannot change which mail is found or the ranking, and the added time is microseconds. It does add to what the agent reads. For retrieval and speed benchmarks, set `MAILRAG_FENCE=off` on the server to return plain results with no `_untrusted` key and no fence paragraph in the `instructions` (the search guidance stays). It is on unless the value is explicitly `off`, `0`, `false` or `no`, and it is for benchmark runs on synthetic or public mail only: never leave it off in a session that reads real mail.
 
 **The answer prompt.** `answer_question`, `mailrag query` and the demo put each retrieved thread inside the same fence in the prompt sent to the local LLM, with a preface saying the fenced text is data, a reminder after it, and a per-thread budget of 40,000 characters (`MAILRAG_ANSWER_THREAD_CHARS`, `0` for no limit). Markdown and HTML images are removed from the model's answer, because an image URL is how a rendered reply leaks data. `MAILRAG_FENCE=off` restores the original plain prompt and leaves the answer alone. The effect on answer quality, and on prompt size and latency (the preface and reminder add roughly 120 words per call, plus the markers), has not been measured: no answer-quality eval exists in the repo yet, so build one and run it with the switch on and off before quoting a number.
 

@@ -69,26 +69,62 @@ def make_nim_reranker(
     return NVIDIARerank(model=model, base_url=base_url, api_key=key, top_n=top_n)
 
 
+def date_range_filter(since: Optional[str], before: Optional[str]):
+    """A Qdrant filter on the chunk's ``date``: ``since`` inclusive, ``before`` exclusive.
+
+    Works on the existing keyword-indexed field (Qdrant parses the string), so no
+    collection needs re-indexing. A date without an offset counts as UTC, and a
+    chunk dated "unknown" never matches.
+    """
+    if not since and not before:
+        return None
+    from qdrant_client import models
+
+    return models.Filter(
+        must=[
+            models.FieldCondition(
+                key="date", range=models.DatetimeRange(gte=since or None, lt=before or None)
+            )
+        ]
+    )
+
+
 class HybridSearcher:
     """Runs the retriever, then (optionally) the reranker postprocessor."""
 
-    def __init__(self, retriever, reranker=None, *, client=None, collection=None):
+    def __init__(
+        self, retriever, reranker=None, *, client=None, collection=None, make_retriever=None
+    ):
         self._retriever = retriever
+        self._make_retriever = make_retriever
         self._reranker = reranker
         self._client = client
         self._collection = collection
 
-    def search(self, query: str) -> List:
-        nodes = self._retriever.retrieve(query)
+    def search(
+        self,
+        query: str,
+        *,
+        pool: Optional[int] = None,
+        since: Optional[str] = None,
+        before: Optional[str] = None,
+    ) -> List:
+        """Retrieve chunks. ``pool``, ``since`` and ``before`` apply to this call only."""
+        retriever = self._retriever
+        if pool is not None or since or before:
+            if self._make_retriever is None:
+                raise ValueError("this searcher cannot change its pool or filter by date")
+            retriever = self._make_retriever(pool, date_range_filter(since, before))
+        nodes = retriever.retrieve(query)
         if self._reranker is not None:
             nodes = self._reranker.postprocess_nodes(nodes, query_str=query)
         return nodes
 
-    def search_threads(self, query: str) -> List[ThreadContext]:
+    def search_threads(self, query: str, **search_options) -> List[ThreadContext]:
         """Search, then expand the hits into attributed ThreadContexts."""
         if self._client is None or self._collection is None:
             raise ValueError("search_threads requires a Qdrant client and collection")
-        nodes = self.search(query)
+        nodes = self.search(query, **search_options)
         return assemble_threads(nodes, self._client, self._collection)
 
     def thread_by_id(self, thread_id: str) -> Optional[ThreadContext]:
@@ -161,12 +197,20 @@ def build_hybrid_searcher(
         vector_store, embed_model=BgeM3LlamaIndexEmbedding(embedder=embedder)
     )
     query_mode = {"hybrid": "hybrid", "sparse": "sparse"}.get(mode, "default")
-    # sparse_top_k is forwarded in both modes; LlamaIndex ignores it in "default" (dense) mode.
-    retriever = index.as_retriever(
-        vector_store_query_mode=query_mode,
-        similarity_top_k=dense_top_k,
-        sparse_top_k=sparse_top_k,
-    )
+
+    def make_retriever(pool: Optional[int] = None, qdrant_filter=None):
+        # sparse_top_k is forwarded in both modes; LlamaIndex ignores it in "default" (dense) mode.
+        extra = {}
+        if qdrant_filter is not None:
+            extra["vector_store_kwargs"] = {"qdrant_filters": qdrant_filter}
+        return index.as_retriever(
+            vector_store_query_mode=query_mode,
+            similarity_top_k=pool or dense_top_k,
+            sparse_top_k=pool or sparse_top_k,
+            **extra,
+        )
+
+    retriever = make_retriever()
     # An explicitly injected reranker (e.g. the NIM reranker) wins over the flags,
     # so a benchmark can hold ONE reranker constant across arms.
     if reranker is None:
@@ -174,7 +218,13 @@ def build_hybrid_searcher(
             reranker = make_summary_reranker(top_n=top_n)
         elif rerank:
             reranker = _make_reranker(top_n=top_n)
-    return HybridSearcher(retriever, reranker, client=client, collection=collection)
+    return HybridSearcher(
+        retriever,
+        reranker,
+        client=client,
+        collection=collection,
+        make_retriever=make_retriever,
+    )
 
 
 def build_dense_searcher(
