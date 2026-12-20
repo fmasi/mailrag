@@ -8,7 +8,7 @@ RRF callback (src/query/fusion.py). FlagEmbedding/reranker imports are lazy so t
 module imports cleanly in the unit-test env.
 """
 
-from typing import List, Optional
+from typing import List, Optional, Set
 
 from llama_index.core import VectorStoreIndex
 from llama_index.vector_stores.qdrant import QdrantVectorStore
@@ -158,7 +158,7 @@ class HybridSearcher:
             if not n.node.metadata.get("date")
         }
         parents.discard(None)
-        in_window = set()
+        in_window: Set[str] = set()
         if parents:
             from qdrant_client import models
 
