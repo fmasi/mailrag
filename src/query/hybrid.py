@@ -19,7 +19,12 @@ from src.query.bge_m3_embedding import (
 )
 from src.query.fusion import reciprocal_rank_fusion
 from src.query.summary_rerank import make_summary_reranker
-from src.query.thread_expand import ThreadContext, assemble_threads, build_thread_contexts
+from src.query.thread_expand import (
+    ThreadContext,
+    assemble_threads,
+    build_thread_contexts,
+    extract_thread_ids,
+)
 
 DENSE_VECTOR_NAME = "dense"
 SPARSE_VECTOR_NAME = "sparse"
@@ -141,7 +146,7 @@ class HybridSearcher:
             retriever = self._make_retriever(
                 max(wanted, FILTERED_FETCH), date_range_filter(since, before)
             )
-            nodes = self._within_parent_dates(retriever.retrieve(query), since, before)[:wanted]
+            nodes = self._within_email_dates(retriever.retrieve(query), since, before)[:wanted]
         elif pool is not None:
             nodes = self._make_retriever(pool).retrieve(query)
         else:
@@ -150,12 +155,10 @@ class HybridSearcher:
             nodes = self._reranker.postprocess_nodes(nodes, query_str=query)
         return nodes
 
-    def _within_parent_dates(self, nodes: List, since, before) -> List:
-        """Drop undated chunks whose parent email is not dated within the window."""
+    def _within_email_dates(self, nodes: List, since, before) -> List:
+        """Drop undated chunks whose own email is not dated within the window."""
         parents = {
-            n.node.metadata.get("parent_message_id")
-            for n in nodes
-            if not n.node.metadata.get("date")
+            n.node.metadata.get("message_key") for n in nodes if not n.node.metadata.get("date")
         }
         parents.discard(None)
         in_window: Set[str] = set()
@@ -165,7 +168,7 @@ class HybridSearcher:
             wanted = models.Filter(
                 must=[
                     models.FieldCondition(
-                        key="message_id", match=models.MatchAny(any=sorted(parents))
+                        key="message_key", match=models.MatchAny(any=sorted(parents))
                     ),
                     _date_condition(since, before),
                 ]
@@ -177,16 +180,16 @@ class HybridSearcher:
                     scroll_filter=wanted,
                     limit=1000,
                     offset=offset,
-                    with_payload=["message_id"],
+                    with_payload=["message_key"],
                     with_vectors=False,
                 )
-                in_window.update(p.payload.get("message_id") for p in points)
+                in_window.update(p.payload.get("message_key") for p in points)
                 if offset is None:
                     break
         return [
             n
             for n in nodes
-            if n.node.metadata.get("date") or n.node.metadata.get("parent_message_id") in in_window
+            if n.node.metadata.get("date") or n.node.metadata.get("message_key") in in_window
         ]
 
     def search_threads(self, query: str, **search_options) -> List[ThreadContext]:
@@ -195,6 +198,16 @@ class HybridSearcher:
             raise ValueError("search_threads requires a Qdrant client and collection")
         nodes = self.search(query, **search_options)
         return assemble_threads(nodes, self._client, self._collection)
+
+    def search_thread_ids(self, query: str, **search_options) -> List[str]:
+        """The hits' thread ids in rank order, without assembling any thread."""
+        return extract_thread_ids(self.search(query, **search_options))
+
+    def threads_by_ids(self, thread_ids: List[str]) -> List[ThreadContext]:
+        """Assemble exactly these threads, in this order (a key lookup, not a search)."""
+        if self._client is None or self._collection is None:
+            raise ValueError("threads_by_ids requires a Qdrant client and collection")
+        return build_thread_contexts(self._client, self._collection, list(thread_ids))
 
     def thread_by_id(self, thread_id: str) -> Optional[ThreadContext]:
         """Fetch one thread by exact id, or ``None`` if it is not in the corpus.

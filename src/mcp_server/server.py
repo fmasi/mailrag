@@ -359,6 +359,8 @@ CANDIDATE_CHUNKS = 20
 # The pool used once a caller asks for more threads than the first sample holds.
 MAX_CANDIDATE_CHUNKS = 200
 DEFAULT_SEARCH_TOP_K = 5
+# Threads one call can return, so the output stays bounded now the pool can widen.
+HARD_SEARCH_TOP_K = 50
 SEARCH_NOTE = (
     "Ranked sample, not a complete list: a thread missing here may still exist. "
     "Use grep_email for an exact name, number or address."
@@ -532,6 +534,7 @@ def _search(
     if max_chars < 1:
         raise ValueError("max_chars must be >= 1")
     max_chars = min(max_chars, HARD_SEARCH_MAX_CHARS)
+    top_k = min(top_k, HARD_SEARCH_TOP_K)
     if offset < 0:
         raise ValueError("offset must be >= 0")
     dates = _date_window(since, before)
@@ -545,17 +548,22 @@ def _search(
         # Search must still work without a resolvable collection; it just cannot
         # scope an attachment lookup, so it will report no attachment names.
         resolved_collection = collection
-    contexts = list(searcher.search_threads(query, **dates))
     pool = CANDIDATE_CHUNKS
-    # A default search never widens: only paging or a larger top_k asks for more.
-    if offset + top_k > len(contexts) and (offset or top_k > DEFAULT_SEARCH_TOP_K):
-        # Asked past the first sample: append what a wider pool adds. The first
-        # sample keeps its order in front, so pages never overlap or skip.
-        seen = {c.thread_id for c in contexts}
-        wider = searcher.search_threads(query, pool=MAX_CANDIDATE_CHUNKS, **dates)
-        contexts += [c for c in wider if c.thread_id not in seen]
-        pool = MAX_CANDIDATE_CHUNKS
-    page = contexts[offset : offset + top_k]
+    # A default search is one retrieval; only paging or a larger top_k asks for more.
+    if not offset and top_k <= DEFAULT_SEARCH_TOP_K:
+        contexts = list(searcher.search_threads(query, **dates))
+        page, in_sample = contexts[:top_k], len(contexts)
+    else:
+        ids = searcher.search_thread_ids(query, **dates)
+        if offset + top_k > len(ids):
+            # Past the first sample: append what a wider pool adds. The first sample
+            # keeps its order in front, so pages never overlap or skip.
+            pool = MAX_CANDIDATE_CHUNKS
+            wider = searcher.search_thread_ids(query, pool=pool, **dates)
+            seen = set(ids)
+            ids += [t for t in wider if t not in seen]
+        # Assemble only the page: a wide sample can hold hundreds of threads.
+        page, in_sample = searcher.threads_by_ids(ids[offset : offset + top_k]), len(ids)
     # One store handle for the whole result set: attachment names are a per-hit
     # lookup, and opening a connection per row would make a 5-hit search pay for
     # five of them.
@@ -575,7 +583,7 @@ def _search(
                 )
                 for c in page
             ]
-    return rows, len(contexts), pool
+    return rows, in_sample, pool
 
 
 def search_email(
@@ -1186,7 +1194,7 @@ SEARCH_GUIDANCE = (
     "exist. To find mail about a person, product or topic, include names, dates and specifics in "
     "the query, and run several narrower searches. When you know roughly when, pass since and before "
     "(YYYY-MM-DD). To find an exact word, name, number or address, "
-    "use grep_email (it reads the raw mail and says when its scan was cut short). The dates in the results show what the sample happened to include, not a time window."
+    "use grep_email (it reads the raw mail and says when its scan was cut short). Without since/before, the dates in the results show what the sample happened to include, not a time window."
 )
 
 
@@ -1319,12 +1327,13 @@ def build_server(default_collection: Optional[str] = None):
         Returns ``{results, returned, threads_in_sample, candidate_chunks, offset,
         next_offset, exhaustive, oldest_date, newest_date, note}``; the hits are in
         ``results``. To see more, call again with ``offset=next_offset`` (None when
-        this sample has no more). ``exhaustive`` is always false.
+        this sample has no more; a next page can still turn out empty).
+        ``exhaustive`` is always false.
 
         Args:
             query: Natural-language search query.
             collection: Corpus to search (default: server-resolved collection).
-            top_k: Maximum number of threads to return (default 5).
+            top_k: Maximum number of threads to return (default 5, at most 50).
             mode: Retrieval leg — ``hybrid`` (default), ``dense`` or ``sparse``.
             max_chars: Snippet window size per hit (default 500, hard cap 4000).
             full: Return the full thread text instead of a snippet (default False).

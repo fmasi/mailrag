@@ -93,7 +93,7 @@ even with `MAILRAG_FENCE=off`.
 - **Args:**
   - `query` (str, required) — natural-language search query.
   - `collection` (str, optional) — corpus to search; defaults to the resolved default.
-  - `top_k` (int, default 5) — maximum threads to return.
+  - `top_k` (int, default 5) — maximum threads to return, clamped to **50**.
   - `mode` (str, default `"hybrid"`) — retrieval leg: `hybrid` (dense+sparse RRF),
     `dense` (dense-only), or `sparse` (sparse-only).
   - `max_chars` (int, default 500) — snippet window size per hit. Clamped to a hard
@@ -103,14 +103,17 @@ even with `MAILRAG_FENCE=off`.
   - `since`, `before` (str, optional) — `YYYY-MM-DD`, UTC; `since` is inclusive and
     `before` exclusive. They filter the passages searched: a thread matches when a
     matching passage is in range, and is returned whole. Text from an attachment
-    counts as dated like the email that carried it. Mail with no date never matches. The filter runs on the existing `date` field, so nothing is re-indexed.
+    counts as dated like the email that carried it. Mail with no date never matches. A date-filtered search looks
+    at 200 passages before dropping out-of-range attachment text, so in a corpus
+    heavy with attachments it can return fewer threads than are in range. The filter runs on the existing `date` field, so nothing is re-indexed.
   - `offset` (int, default 0) — threads to skip. Pass the previous `next_offset`.
 - **Returns:** `{results, returned, threads_in_sample, candidate_chunks, offset, next_offset, exhaustive, oldest_date, newest_date, note}`.
   `results` holds up to `top_k` **bounded** rows
   `{thread_id, subject, num_emails, snippet, collection, date, last_date, from, to, message_ids, attachment_names}`.
   With `full=true`, `snippet` is replaced by `text` (the whole thread), and
   `collection` names the corpus that answered.
-  `next_offset` is `null` when this sample has nothing further. `candidate_chunks` is
+  `next_offset` is `null` when this sample has nothing further; a next page can still
+  turn out empty. `candidate_chunks` is
   the passage pool used (20, or 200 once you ask past the first sample), and
   `exhaustive` is always `false`. `oldest_date` and `newest_date` (`YYYY-MM-DD`) span
   the returned rows only, not the corpus, and are `null` when no row has a readable date.

@@ -47,7 +47,7 @@ def _client():
                     DENSE_VECTOR_NAME: [1.0, 1.0, 1.0, 1.0],
                     SPARSE_VECTOR_NAME: models.SparseVector(indices=[1], values=[1.0]),
                 },
-                payload={"date": d, "text": "body", "thread_id": f"t{i}", "message_id": f"<{i}>"},
+                payload={"date": d, "text": "body", "thread_id": f"t{i}", "message_key": f"k{i}"},
             )
             for i, d in enumerate(DATES)
         ],
@@ -82,15 +82,15 @@ class TestDateFilteredRetrieval(unittest.TestCase):
                         DENSE_VECTOR_NAME: [1.0, 1.0, 1.0, 1.0],
                         SPARSE_VECTOR_NAME: models.SparseVector(indices=[1], values=[1.0]),
                     },
-                    payload={"text": "file", "thread_id": f"t{i}", "parent_message_id": parent},
+                    payload={"text": "file", "thread_id": f"t{i}", "message_key": key},
                 )
-                for i, parent in enumerate(["<0>", "<3>", "<nobody>"])
+                for i, key in enumerate(["k0", "k3", "nobody"])
             ],
         )
         searcher = build_hybrid_searcher("c", client=client, embedder=_Embedder())
         hits = searcher.search("body", since="2026-12-07")
-        files = [n.node.metadata for n in hits if n.node.metadata.get("parent_message_id")]
-        self.assertEqual([m["parent_message_id"] for m in files], ["<3>"])
+        files = [n.node.metadata for n in hits if not n.node.metadata.get("date")]
+        self.assertEqual([m["message_key"] for m in files], ["k3"])
         self.assertEqual(len(hits), 3)
 
     def test_pool_bounds_one_call(self):
@@ -109,11 +109,18 @@ class _Tiered:
 
     def __init__(self):
         self.calls = []
+        self.assembled = []
+
+    def search_thread_ids(self, query, **options):
+        self.calls.append(options)
+        return ["e", "c", "a", "d", "b"] if "pool" in options else ["a", "b", "c"]
+
+    def threads_by_ids(self, ids):
+        self.assembled.append(list(ids))
+        return [_thread(t) for t in ids]
 
     def search_threads(self, query, **options):
-        self.calls.append(options)
-        order = ["e", "c", "a", "d", "b"] if "pool" in options else ["a", "b", "c"]
-        return [_thread(t) for t in order]
+        return self.threads_by_ids(self.search_thread_ids(query, **options))
 
 
 class TestPaging(unittest.TestCase):
@@ -137,6 +144,16 @@ class TestPaging(unittest.TestCase):
         _, out, searcher = self._page()  # 3 threads, default top_k of 5
         self.assertEqual(searcher.calls, [{}])
         self.assertEqual(out["next_offset"], 3)
+
+    def test_only_the_page_is_assembled(self):
+        _, _, searcher = self._page(top_k=2, offset=2)
+        self.assertEqual(searcher.assembled, [["c", "e"]])
+
+    def test_top_k_is_capped(self):
+        searcher = _Tiered()
+        searcher.search_thread_ids = lambda query, **_: [f"t{i}" for i in range(300)]
+        out = server.search_envelope("q", top_k=10_000, searcher=searcher)
+        self.assertEqual(out["returned"], server.HARD_SEARCH_TOP_K)
 
     def test_dates_reach_every_search(self):
         _, _, searcher = self._page(top_k=9, since="2026-01-01", before="2026-02-01")
