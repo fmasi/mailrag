@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import plistlib
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -11,6 +13,7 @@ from src.sync.schedule import (
     LAUNCHD_LABEL,
     SYSTEMD_UNIT,
     install_hint,
+    render_launchd_check_plist,
     render_launchd_plist,
     render_systemd_units,
     sync_command,
@@ -250,3 +253,36 @@ class TestSchedulerEnvironment(unittest.TestCase):
         path = self._plist()["EnvironmentVariables"]["PATH"]
         self.assertIn("/opt/homebrew/bin", path)
         self.assertIn("/usr/bin", path)
+
+
+class TestCheckPlist(unittest.TestCase):
+    def _load(self, **kw):
+        kw.setdefault("repo_root", "/tmp/repo")
+        kw.setdefault("log_path", "/tmp/check.log")
+        return plistlib.loads(render_launchd_check_plist(**kw).encode("utf-8"))
+
+    def test_runs_the_source_check_daily_under_its_own_label(self):
+        plist = self._load(conda_env="mailrag")
+        self.assertEqual(plist["Label"], "eu.fmasi.mailrag.check")
+        self.assertEqual(plist["StartCalendarInterval"], {"Hour": 9, "Minute": 0})
+        self.assertEqual(plist["ProgramArguments"][-3:], ["sync", "--status", "--check-source"])
+        self.assertNotIn("--due-only", plist["ProgramArguments"])
+
+    def _run(self, code):
+        """Run the wrapper script for real, with a stand-in for osascript."""
+        script = self._load()["ProgramArguments"][2]
+        with tempfile.TemporaryDirectory() as tmp:
+            mark = os.path.join(tmp, "notified")
+            script = script.replace("/usr/bin/osascript -e", f"touch {mark}; true")
+            done = subprocess.run(  # noqa: S603 - fixed argv, the script under test
+                ["/bin/sh", "-c", script, "sh", "/bin/sh", "-c", f"exit {code}"],
+                capture_output=True,
+            )
+            return done.returncode, os.path.exists(mark)
+
+    def test_passing_check_is_silent(self):
+        self.assertEqual(self._run(0), (0, False))
+
+    def test_failing_check_notifies_and_keeps_its_exit_code(self):
+        self.assertEqual(self._run(1), (1, True))
+        self.assertEqual(self._run(2), (2, True))

@@ -414,6 +414,17 @@ account's secret and a network, so it is not part of a plain `--status`. It cann
 see a message that was fetched, never indexed, and is older than the newest indexed
 one. Mail deferred on purpose (an LLM endpoint that is down) does show up.
 
+To have it run by itself (macOS):
+
+```bash
+./mailrag sync --install-check-agent --conda-env mailrag
+```
+
+That writes a second LaunchAgent, `eu.fmasi.mailrag.check`, which runs the check
+daily at 09:00 (or when the machine next wakes), appends to `~/.mailrag/check.log`
+and shows a notification when it does not pass. It is separate from the sync unit so
+that it still runs when that one has stopped.
+
 The staleness bound was **48 h** when the interval was 12 h. Against the 4 h
 interval actually installed, that let twelve consecutive missed ticks pass without
 a word — which is how a 20 h outage went unnoticed until someone thought to ask.
