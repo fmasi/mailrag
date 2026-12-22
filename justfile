@@ -12,8 +12,8 @@ mypy_version := "2.1.0"
 # `allow-ghsas`). Each one is an advisory with NO fixed release; the reason sits next to it in
 # ci.yml and in pyproject's security-floor block.
 # Drop an entry as soon as a fix ships (and raise the floor in pyproject.toml).
-# None today: the last one, nltk's PYSEC-2026-3740, was fixed in 3.10.4.
-audit_ignores := ""
+# Today: pillow GHSA-rr9w-vmjp-9cg9 (ImageMath, unused here).
+audit_ignores := "--ignore-vuln GHSA-rr9w-vmjp-9cg9"
 
 default: ci
 

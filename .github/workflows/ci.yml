@@ -183,9 +183,11 @@ jobs:
       # --ignore-vuln is ONLY for an advisory with NO fixed release, each with
       # its reason here and the same list in the justfile's `audit_ignores` and
       # in dependency-review.yml's `allow-ghsas` (by GHSA ID).
-      # Drop an entry, and raise the floor, as soon as its fix ships. None
-      # today: the last one, nltk's PYSEC-2026-3740, was fixed in 3.10.4.
+      # Drop an entry, and raise the floor, as soon as its fix ships.
+      # Today: pillow GHSA-rr9w-vmjp-9cg9, a crash in ImageMath, which mailrag
+      # never calls; 13.0.0 is the latest release.
       - name: Run pip-audit
         run: >
           poetry run pip-audit
           --vulnerability-service osv
+          --ignore-vuln GHSA-rr9w-vmjp-9cg9
