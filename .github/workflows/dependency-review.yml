@@ -30,5 +30,5 @@ jobs:
           fail-on-severity: moderate
           # The same no-fix exceptions as pip-audit (ci.yml `pip-audit`, the justfile's
           # `audit_ignores`), each an advisory with NO fixed release; keep the three in step.
-          # None today (nltk's GHSA-8mgp-746c-j5xp was fixed in 3.10.4); add `allow-ghsas:`
-          # back with the next one.
+          # Today: pillow's ImageMath crash, unused here; 13.0.0 is the latest release.
+          allow-ghsas: GHSA-rr9w-vmjp-9cg9

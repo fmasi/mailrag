@@ -36,7 +36,7 @@ llama-index-postprocessor-nvidia-rerank = {version = "^0.6.0", optional = true}
 # is load_dataset(name, split=, cache_dir=) plus select/len/iterate/to_list,
 # all unchanged across the major.
 datasets = "^5.0.1"
-huggingface-hub = "^1.4.1"
+huggingface-hub = "^2.4.0"
 python-dotenv = "^1.2.1"
 pydantic = "^2.12.5"
 rich = "^14.0.0"
@@ -75,7 +75,8 @@ scikit-learn = "^1.5"
 # infinite loops and long runtimes or large memory use on hostile xref tables, page trees,
 # page labels and encrypted files.
 # pypdf parses attacker-chosen attachments, so this floor matters more than most.
-pypdf = "^6.21.4"
+#   pypdf — CVE-2026-150312 (GHSA-vxwm-8m4v-3m2w), fixed in 7.2.0.
+pypdf = "^7.2.0"
 python-docx = "^1.1"
 openpyxl = "^3.1"
 python-pptx = "^1.0"
@@ -89,6 +90,9 @@ pdf2image = "^1.17"
 # 13.0 is the CVE floor: 12.3.0 is affected by CVE-2026-112902, fixed only in 13.0.0 (a
 # major bump, so the old ^12.3 cap had to widen to ^13.0). 12.2 was affected by
 # CVE-2026-54059/54060/55379/55380/55798 (PYSEC-2026-2253..2257), fixed in 12.3.0.
+#   pillow — GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940), ImageMath divide/modulo crash, has
+#            no fixed release (13.0.0 is the latest). mailrag never calls ImageMath.
+#            Ignored in ci.yml, the justfile and dependency-review.yml until one ships.
 pillow = "^13.0"
 # Official Model Context Protocol SDK — powers the stdio MCP server
 # (src/mcp_server) that exposes the email-RAG query path to MCP clients.
@@ -131,8 +135,9 @@ soupsieve = "^4.0.0"
 #   inscriptis — via FlagEmbedding / ir-datasets. CVE-2026-132277
 #                (GHSA-q87h-c5m7-659j), quadratic memory in get_text(), fixed in 2.7.6.
 inscriptis = "^2.7.6"
-#   transformers — CVE-2026-5241 (PYSEC-2026-2290), fixed in 5.5.0.
-transformers = "^5.5.0"
+#   transformers — CVE-2026-5241 (PYSEC-2026-2290), fixed in 5.5.0; CVE-2026-145808,
+#                fixed in 5.25.0.
+transformers = "^5.25.0"
 #   click — CVE-2026-7246 (PYSEC-2026-2132), fixed in 8.3.3; pin the 8.4 line.
 click = "^8.4.1"
 #   aiohttp — pulled in by llama-index-core / openai / fsspec.
