@@ -75,6 +75,7 @@ scikit-learn = "^1.5"
 # infinite loops and long runtimes or large memory use on hostile xref tables, page trees,
 # page labels and encrypted files.
 # pypdf parses attacker-chosen attachments, so this floor matters more than most.
+#   pypdf — CVE-2026-150312 (GHSA-vxwm-8m4v-3m2w), fixed in 7.2.0.
 pypdf = "^7.2.0"
 python-docx = "^1.1"
 openpyxl = "^3.1"
