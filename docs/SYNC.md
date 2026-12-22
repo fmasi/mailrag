@@ -421,8 +421,10 @@ To have it run by itself (macOS):
 ```
 
 That writes a second LaunchAgent, `eu.fmasi.mailrag.check`, which runs the check
-daily at 09:00 (or when the machine next wakes), appends to `~/.mailrag/check.log`
-and shows a notification when it does not pass. It is separate from the sync unit so
+at login and daily at 09:00 (or when the machine next wakes), appends to
+`~/.mailrag/check.log` and shows a notification when it does not pass, after one
+retry ten minutes later if it could not look. `--account`, `--accounts` and `--state`
+given at install are kept. It is separate from the sync unit so
 that it still runs when that one has stopped.
 
 The staleness bound was **48 h** when the interval was 12 h. Against the 4 h

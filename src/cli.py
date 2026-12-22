@@ -899,8 +899,15 @@ def _install_check_agent(args) -> int:
         return 1
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
     target = os.path.expanduser(f"~/Library/LaunchAgents/{schedule.CHECK_LABEL}.plist")
+    # The job runs from the repo, so relative paths are resolved now.
+    passed = []
+    if args.account:
+        passed += ["--account", args.account]
+    for flag, value in (("--accounts", args.accounts), ("--state", args.state)):
+        if value:
+            passed += [flag, os.path.abspath(os.path.expanduser(value))]
     content = schedule.render_launchd_check_plist(
-        repo_root=repo_root, log_path=log_path, conda_env=args.conda_env
+        repo_root=repo_root, log_path=log_path, conda_env=args.conda_env, extra_args=passed
     )
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "w", encoding="utf-8") as fh:
@@ -986,7 +993,9 @@ def _configure_sync(p):
         help="with --install-agent or --install-check-agent: conda env to run in (a scheduler inherits no shell setup)",
     )
     p.add_argument(
-        "--log", default=None, help="with --install-agent: log file for the scheduled run"
+        "--log",
+        default=None,
+        help="with --install-agent or --install-check-agent: log file for the scheduled run",
     )
 
 

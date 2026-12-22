@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from src.cli import _install_check_agent, build_parser
 from src.sync.schedule import (
     LAUNCHD_LABEL,
     SYSTEMD_UNIT,
@@ -268,21 +269,67 @@ class TestCheckPlist(unittest.TestCase):
         self.assertEqual(plist["ProgramArguments"][-3:], ["sync", "--status", "--check-source"])
         self.assertNotIn("--due-only", plist["ProgramArguments"])
 
-    def _run(self, code):
-        """Run the wrapper script for real, with a stand-in for osascript."""
+    def _run(self, *codes):
+        """Run the wrapper for real: one exit code per attempt, stand-ins for sleep
+        and osascript. Returns (exit code, attempts, notification text)."""
         script = self._load()["ProgramArguments"][2]
         with tempfile.TemporaryDirectory() as tmp:
-            mark = os.path.join(tmp, "notified")
-            script = script.replace("/usr/bin/osascript -e", f"touch {mark}; true")
+            note, tries = os.path.join(tmp, "note"), os.path.join(tmp, "tries")
+            script = script.replace("/usr/bin/osascript -e", f"printf %s >{note}")
+            script = script.replace("sleep 600", ":")
+            check = f"echo >>{tries}; n=$(wc -l <{tries}); shift $((n-1)); exit $1"
             done = subprocess.run(  # noqa: S603 - fixed argv, the script under test
-                ["/bin/sh", "-c", script, "sh", "/bin/sh", "-c", f"exit {code}"],
+                ["/bin/sh", "-c", script, "sh", "/bin/sh", "-c", check, "sh"]
+                + [str(c) for c in codes],
                 capture_output=True,
             )
-            return done.returncode, os.path.exists(mark)
+            with open(tries) as fh:
+                attempts = len(fh.readlines())
+            text = ""
+            if os.path.exists(note):
+                with open(note) as fh:
+                    text = fh.read()
+            return done.returncode, attempts, text
 
     def test_passing_check_is_silent(self):
-        self.assertEqual(self._run(0), (0, False))
+        self.assertEqual(self._run(0), (0, 1, ""))
 
-    def test_failing_check_notifies_and_keeps_its_exit_code(self):
-        self.assertEqual(self._run(1), (1, True))
-        self.assertEqual(self._run(2), (2, True))
+    def test_mail_waiting_notifies_without_a_retry(self):
+        code, attempts, text = self._run(1)
+        self.assertEqual((code, attempts), (1, 1))
+        self.assertIn("waiting to be indexed", text)
+
+    def test_could_not_look_is_retried_before_it_notifies(self):
+        self.assertEqual(self._run(2, 0), (0, 2, ""))
+        code, attempts, text = self._run(2, 2)
+        self.assertEqual((code, attempts), (2, 2))
+        self.assertIn("could not run", text)
+
+    def test_install_passes_the_selection_flags(self):
+        argv = self._load(extra_args=["--account", "a1"])["ProgramArguments"]
+        self.assertEqual(argv[-2:], ["--account", "a1"])
+
+
+class TestInstallCheckAgent(unittest.TestCase):
+    def _install(self, platform, home, *extra):
+        args = build_parser().parse_args(["sync", "--install-check-agent", *extra])
+        with (
+            mock.patch("src.cli.sys.platform", platform),
+            mock.patch.dict(os.environ, {"HOME": home}),
+            mock.patch("builtins.print"),
+        ):
+            return _install_check_agent(args)
+
+    def test_writes_the_plist_with_absolute_paths(self):
+        with tempfile.TemporaryDirectory() as home:
+            code = self._install("darwin", home, "--account", "a1", "--state", "s.db")
+            target = os.path.join(home, "Library/LaunchAgents/eu.fmasi.mailrag.check.plist")
+            with open(target, "rb") as fh:
+                argv = plistlib.load(fh)["ProgramArguments"]
+        self.assertEqual(code, 0)
+        self.assertEqual(argv[-4:], ["--account", "a1", "--state", os.path.abspath("s.db")])
+
+    def test_refuses_elsewhere_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.assertEqual(self._install("linux", home), 1)
+            self.assertEqual(os.listdir(home), [])

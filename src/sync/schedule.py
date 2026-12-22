@@ -244,13 +244,21 @@ def render_launchd_plist(
 """
 
 
+CHECK_RETRY_SECONDS = 600
+
 # Runs the check, stamps the log, and shows a notification when it did not pass. A
-# log nobody opens is not an alarm. "$@" carries the argv, so nothing is re-quoted.
+# log nobody opens is not an alarm. Exit 2 (could not look) gets a second try, since
+# a tick at wake can run before the network is up. "$@" carries the argv, so nothing
+# is re-quoted.
+_NOTIFY = """/usr/bin/osascript -e 'display notification "{}" with title "mailrag"'"""
 _CHECK_SCRIPT = (
-    'date; "$@"; code=$?; if [ $code -ne 0 ]; then '
-    "/usr/bin/osascript -e 'display notification "
-    '"Mail may be missing from the index. See the check log." with title "mailrag"\'; '
-    "fi; exit $code"
+    'date; "$@"; code=$?; '
+    f'if [ $code -eq 2 ]; then sleep {CHECK_RETRY_SECONDS}; date; "$@"; code=$?; fi; '
+    "if [ $code -eq 1 ]; then "
+    + _NOTIFY.format("Mail is waiting to be indexed. See the check log.")
+    + "; elif [ $code -ne 0 ]; then "
+    + _NOTIFY.format("The mail check could not run. See the check log.")
+    + "; fi; exit $code"
 )
 
 
@@ -260,6 +268,7 @@ def render_launchd_check_plist(
     log_path: str,
     conda_env: Optional[str] = None,
     environment: Optional[dict] = None,
+    extra_args: Optional[List[str]] = None,
 ) -> str:
     """Render the daily ``sync --status --check-source`` LaunchAgent (macOS).
 
@@ -267,7 +276,9 @@ def render_launchd_check_plist(
     that one has stopped, so it must not depend on it.
     """
     argv = ["/bin/sh", "-c", _CHECK_SCRIPT, "sh"] + sync_command(
-        repo_root=repo_root, conda_env=conda_env, extra_args=["--status", "--check-source"]
+        repo_root=repo_root,
+        conda_env=conda_env,
+        extra_args=["--status", "--check-source", *(extra_args or [])],
     )
     return plistlib.dumps(
         {
@@ -276,6 +287,8 @@ def render_launchd_check_plist(
             "WorkingDirectory": os.path.abspath(repo_root),
             "EnvironmentVariables": scheduler_environment(environment),
             "StartCalendarInterval": {"Hour": CHECK_HOUR, "Minute": 0},
+            # A Mac switched off at CHECK_HOUR would otherwise skip that day.
+            "RunAtLoad": True,
             "StandardOutPath": log_path,
             "StandardErrorPath": log_path,
             "ProcessType": "Background",
