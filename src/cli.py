@@ -680,7 +680,15 @@ def _cmd_sync(args):
 
     state = _sync_state_path(args)
     try:
-        accounts = _sync_accounts(args)
+        try:
+            accounts = _sync_accounts(args)
+        except (Exception, SystemExit) as exc:
+            if not args.check_source:
+                raise
+            # Exit 1 means "mail is waiting"; an account that no longer resolves is
+            # "could not look". The text names accounts and paths, never secrets.
+            print(f"  WARNING: could not check the mailbox: {exc}")
+            return 2
 
         if args.check_source and not args.status:
             raise ValueError("--check-source goes with --status")

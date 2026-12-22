@@ -339,3 +339,15 @@ class TestInstallCheckAgent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             self.assertEqual(self._install("linux", home), 1)
             self.assertEqual(os.listdir(home), [])
+
+
+class TestCheckWithABrokenConfig(unittest.TestCase):
+    def test_unknown_account_is_could_not_look_not_mail_waiting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts = os.path.join(tmp, "accounts.yaml")
+            with open(accounts, "w") as fh:
+                fh.write("accounts: []\n")
+            argv = ["sync", "--status", "--check-source", "--accounts", accounts]
+            args = build_parser().parse_args(argv + ["--state", os.path.join(tmp, "s.db")])
+            with mock.patch("builtins.print"):
+                self.assertEqual(args.func(args), 2)
