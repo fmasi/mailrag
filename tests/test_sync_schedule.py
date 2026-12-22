@@ -294,16 +294,16 @@ class TestCheckPlist(unittest.TestCase):
     def test_passing_check_is_silent(self):
         self.assertEqual(self._run(0), (0, 1, ""))
 
-    def test_mail_waiting_notifies_without_a_retry(self):
+    def test_exit_1_notifies_without_a_retry_or_a_guess_at_the_cause(self):
         code, attempts, text = self._run(1)
         self.assertEqual((code, attempts), (1, 1))
-        self.assertIn("waiting to be indexed", text)
+        self.assertIn("did not pass", text)
 
     def test_could_not_look_is_retried_before_it_notifies(self):
         self.assertEqual(self._run(2, 0), (0, 2, ""))
         code, attempts, text = self._run(2, 2)
         self.assertEqual((code, attempts), (2, 2))
-        self.assertIn("could not run", text)
+        self.assertIn("did not pass", text)
 
     def test_install_passes_the_selection_flags(self):
         argv = self._load(extra_args=["--account", "a1"])["ProgramArguments"]
@@ -322,12 +322,18 @@ class TestInstallCheckAgent(unittest.TestCase):
 
     def test_writes_the_plist_with_absolute_paths(self):
         with tempfile.TemporaryDirectory() as home:
-            code = self._install("darwin", home, "--account", "a1", "--state", "s.db")
+            code = self._install(
+                "darwin", home, "--account", "a1", "--accounts", "a.yaml", "--state", "s.db"
+            )
             target = os.path.join(home, "Library/LaunchAgents/eu.fmasi.mailrag.check.plist")
             with open(target, "rb") as fh:
                 argv = plistlib.load(fh)["ProgramArguments"]
         self.assertEqual(code, 0)
-        self.assertEqual(argv[-4:], ["--account", "a1", "--state", os.path.abspath("s.db")])
+        self.assertEqual(
+            argv[-6:],
+            ["--account", "a1", "--accounts", os.path.abspath("a.yaml")]
+            + ["--state", os.path.abspath("s.db")],
+        )
 
     def test_refuses_elsewhere_and_writes_nothing(self):
         with tempfile.TemporaryDirectory() as home:

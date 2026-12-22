@@ -248,17 +248,16 @@ CHECK_RETRY_SECONDS = 600
 
 # Runs the check, stamps the log, and shows a notification when it did not pass. A
 # log nobody opens is not an alarm. Exit 2 (could not look) gets a second try, since
-# a tick at wake can run before the network is up. "$@" carries the argv, so nothing
-# is re-quoted.
-_NOTIFY = """/usr/bin/osascript -e 'display notification "{}" with title "mailrag"'"""
+# a tick at wake can run before the network is up. The message does not say why: exit
+# 1 means mail is waiting, but Python and conda also exit 1 when they fail, so only
+# the log can tell. "$@" carries the argv, so nothing is re-quoted.
 _CHECK_SCRIPT = (
     'date; "$@"; code=$?; '
     f'if [ $code -eq 2 ]; then sleep {CHECK_RETRY_SECONDS}; date; "$@"; code=$?; fi; '
-    "if [ $code -eq 1 ]; then "
-    + _NOTIFY.format("Mail is waiting to be indexed. See the check log.")
-    + "; elif [ $code -ne 0 ]; then "
-    + _NOTIFY.format("The mail check could not run. See the check log.")
-    + "; fi; exit $code"
+    "if [ $code -ne 0 ]; then "
+    "/usr/bin/osascript -e 'display notification "
+    '"The mail check did not pass. See the check log." with title "mailrag"\'; '
+    "fi; exit $code"
 )
 
 
