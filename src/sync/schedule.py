@@ -20,6 +20,7 @@ staleness as the backstop.
 from __future__ import annotations
 
 import os
+import plistlib
 import shutil
 import sys
 from datetime import datetime
@@ -27,6 +28,8 @@ from typing import Iterable, List, Optional
 
 LAUNCHD_LABEL = "eu.fmasi.mailrag.sync"
 SYSTEMD_UNIT = "mailrag-sync"
+CHECK_LABEL = "eu.fmasi.mailrag.check"
+CHECK_HOUR = 9  # local time; launchd runs a missed calendar job when the machine wakes
 
 # How early a tick may arrive and still count as due, as a fraction of the
 # account's cadence. Without it, a strict comparison loses a whole period to
@@ -239,6 +242,57 @@ def render_launchd_plist(
 </dict>
 </plist>
 """
+
+
+CHECK_RETRY_SECONDS = 600
+
+# Runs the check, stamps the log, and shows a notification when it did not pass. A
+# log nobody opens is not an alarm. Exit 2 (could not look) gets a second try, since
+# a tick at wake can run before the network is up. The message does not say why: exit
+# 1 means mail is waiting, but Python and conda also exit 1 when they fail, so only
+# the log can tell. "$@" carries the argv, so nothing is re-quoted.
+_CHECK_SCRIPT = (
+    'date; "$@"; code=$?; '
+    f'if [ $code -eq 2 ]; then sleep {CHECK_RETRY_SECONDS}; date; "$@"; code=$?; fi; '
+    "if [ $code -ne 0 ]; then "
+    "/usr/bin/osascript -e 'display notification "
+    '"The mail check did not pass. See the check log." with title "mailrag"\'; '
+    "fi; exit $code"
+)
+
+
+def render_launchd_check_plist(
+    *,
+    repo_root: str,
+    log_path: str,
+    conda_env: Optional[str] = None,
+    environment: Optional[dict] = None,
+    extra_args: Optional[List[str]] = None,
+) -> str:
+    """Render the daily ``sync --status --check-source`` LaunchAgent (macOS).
+
+    Separate from the sync unit on purpose: the check is there to notice when
+    that one has stopped, so it must not depend on it.
+    """
+    argv = ["/bin/sh", "-c", _CHECK_SCRIPT, "sh"] + sync_command(
+        repo_root=repo_root,
+        conda_env=conda_env,
+        extra_args=["--status", "--check-source", *(extra_args or [])],
+    )
+    return plistlib.dumps(
+        {
+            "Label": CHECK_LABEL,
+            "ProgramArguments": argv,
+            "WorkingDirectory": os.path.abspath(repo_root),
+            "EnvironmentVariables": scheduler_environment(environment),
+            "StartCalendarInterval": {"Hour": CHECK_HOUR, "Minute": 0},
+            # A Mac switched off at CHECK_HOUR would otherwise skip that day.
+            "RunAtLoad": True,
+            "StandardOutPath": log_path,
+            "StandardErrorPath": log_path,
+            "ProcessType": "Background",
+        }
+    ).decode("utf-8")
 
 
 def render_systemd_units(

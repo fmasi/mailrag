@@ -680,7 +680,15 @@ def _cmd_sync(args):
 
     state = _sync_state_path(args)
     try:
-        accounts = _sync_accounts(args)
+        try:
+            accounts = _sync_accounts(args)
+        except (Exception, SystemExit) as exc:
+            if not args.check_source:
+                raise
+            # Exit 1 means "mail is waiting"; an account that no longer resolves is
+            # "could not look". The text names accounts and paths, never secrets.
+            print(f"  WARNING: could not check the mailbox: {exc}")
+            return 2
 
         if args.check_source and not args.status:
             raise ValueError("--check-source goes with --status")
@@ -754,6 +762,8 @@ def _cmd_sync(args):
 
         if args.install_agent:
             return _install_sync_agent(args, accounts)
+        if args.install_check_agent:
+            return _install_check_agent(args)
 
         from src.sync.factory import build_source  # noqa: PLC0415
         from src.sync.runner import sync_account  # noqa: PLC0415
@@ -883,6 +893,37 @@ def _install_sync_agent(args, accounts):
     return 0
 
 
+def _install_check_agent(args) -> int:
+    """Write the daily source-check LaunchAgent (macOS only)."""
+    from src.sync import schedule  # noqa: PLC0415
+
+    repo_root = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
+    log_path = os.path.expanduser(args.log or "~/.mailrag/check.log")
+    if sys.platform != "darwin":
+        print(
+            "--install-check-agent writes a macOS LaunchAgent. Elsewhere, schedule "
+            "`mailrag sync --status --check-source` with cron and alert on a non-zero exit."
+        )
+        return 1
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    target = os.path.expanduser(f"~/Library/LaunchAgents/{schedule.CHECK_LABEL}.plist")
+    # The job runs from the repo, so relative paths are resolved now.
+    passed = []
+    if args.account:
+        passed += ["--account", args.account]
+    for flag, value in (("--accounts", args.accounts), ("--state", args.state)):
+        if value:
+            passed += [flag, os.path.abspath(os.path.expanduser(value))]
+    content = schedule.render_launchd_check_plist(
+        repo_root=repo_root, log_path=log_path, conda_env=args.conda_env, extra_args=passed
+    )
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    print(f"wrote {target}\n\n{schedule.install_hint('darwin', label=schedule.CHECK_LABEL)}")
+    return 0
+
+
 def _check_source(account, state) -> int:
     """Compare the index with the mailbox. 0 up to date, 1 behind, 2 could not look."""
     from datetime import datetime, timezone  # noqa: PLC0415
@@ -950,12 +991,19 @@ def _configure_sync(p):
         help="write a launchd LaunchAgent (macOS) or systemd user timer (Linux) and exit",
     )
     p.add_argument(
-        "--conda-env",
-        default=None,
-        help="with --install-agent: conda env to run in (a scheduler inherits no shell setup)",
+        "--install-check-agent",
+        action="store_true",
+        help="write a daily LaunchAgent (macOS) that runs --status --check-source and exit",
     )
     p.add_argument(
-        "--log", default=None, help="with --install-agent: log file for the scheduled run"
+        "--conda-env",
+        default=None,
+        help="with --install-agent or --install-check-agent: conda env to run in (a scheduler inherits no shell setup)",
+    )
+    p.add_argument(
+        "--log",
+        default=None,
+        help="with --install-agent or --install-check-agent: log file for the scheduled run",
     )
 
 
