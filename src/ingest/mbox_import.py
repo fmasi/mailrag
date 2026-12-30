@@ -34,7 +34,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import BinaryIO, Iterable, Iterator, Optional, Sequence, Tuple
+from typing import IO, Iterable, Iterator, Optional, Sequence, Tuple
 
 from src.attachments.location import safe_dirname
 from src.onboard import MANIFEST_DIR, record_profile_for_collection
@@ -72,7 +72,7 @@ class ImportReport:
     profile_path: str = ""
 
 
-def iter_mbox_messages(stream: BinaryIO) -> Iterator[bytes]:
+def iter_mbox_messages(stream: IO[bytes]) -> Iterator[bytes]:
     """Yield each message of an mbox byte stream, without its separator line.
 
     Undoes ``>From `` quoting. Anything before the first separator is ignored.
@@ -118,7 +118,7 @@ def gmail_labels(raw: bytes) -> list:
 
 
 @contextmanager
-def _mbox_streams(path: str, report: "ImportReport") -> Iterator[Iterable[Tuple[str, BinaryIO]]]:
+def _mbox_streams(path: str, report: "ImportReport") -> Iterator[Iterable[Tuple[str, IO[bytes]]]]:
     """``(name, stream)`` for every mbox in *path*. The one place that knows zips.
 
     Member names are only used to pick ``.mbox`` files: nothing is extracted to a
@@ -130,7 +130,7 @@ def _mbox_streams(path: str, report: "ImportReport") -> Iterator[Iterable[Tuple[
         return
     with zipfile.ZipFile(path) as archive:
 
-        def members() -> Iterator[Tuple[str, BinaryIO]]:
+        def members() -> Iterator[Tuple[str, IO[bytes]]]:
             for info in archive.infolist():
                 if info.filename.lower().endswith(".mbox"):
                     with archive.open(info) as fh:
