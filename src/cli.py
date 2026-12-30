@@ -639,6 +639,26 @@ def _cmd_attachments_get(args):
     return 0
 
 
+def _cmd_collection_delete(args):
+    """Remove one collection and what belongs only to it (dry run without --yes)."""
+    from src import collection_delete
+    from src.terminal_text import printable
+
+    plan = collection_delete.plan_delete(
+        args.name, qdrant_url=args.qdrant_url, accounts_path=args.accounts
+    )
+    if args.yes and not plan.empty:
+        collection_delete.execute(plan)
+    for line in collection_delete.render(plan, done=args.yes):
+        print(printable(line))
+    if plan.empty:
+        print(f"nothing here belongs to a collection named {args.name!r}")
+        return 1
+    if not args.yes:
+        print("dry run: nothing was deleted. Run again with --yes to delete")
+    return 0
+
+
 def _sync_state_path(args):
     from src.sync.state import SyncState  # noqa: PLC0415
 
@@ -1206,6 +1226,23 @@ def build_parser():
         help="re-extract even if a cached result exists for this extractor",
     )
     atg.set_defaults(func=_cmd_attachments_get)
+
+    co = sub.add_parser("collection", help="manage a collection (delete)")
+    co_sub = co.add_subparsers(dest="action", required=True, metavar="<action>")
+    cod = co_sub.add_parser("delete", help="remove a collection and the files only it uses")
+    cod.add_argument("name")
+    cod.add_argument(
+        "--yes", action="store_true", help="delete (without it, only list what would go)"
+    )
+    cod.add_argument(
+        "--qdrant-url",
+        default=None,
+        help="Qdrant URL (default: the collection's profile, else http://localhost:6333)",
+    )
+    cod.add_argument(
+        "--accounts", default=None, help="accounts.yaml (default ~/.mailrag/accounts.yaml)"
+    )
+    cod.set_defaults(func=_cmd_collection_delete)
 
     return p
 
