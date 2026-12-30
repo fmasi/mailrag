@@ -43,6 +43,7 @@ keep), never both.
 | `attach` | Store the profile's attachment files in the collection's attachment store, so agents can list and open them (`list_attachments` / `get_attachment`). The recipe form of `attachments build`. | CPU (OCR of small images) | no |
 | `ask` | Answer a question against an indexed collection (hybrid retrieval → thread expansion → grounded answer). | LLM at query time | — |
 | `onboard` | One-shot, zero-config build from an `.eml` directory. | — | — |
+| `import` | Convert a mailbox export (mbox, or zip files holding mbox) into a new collection's `.eml` folder and profile. | — | — |
 | `run` | Execute a persona recipe end-to-end (headless). Needs `--persona`, and `--model` for any LLM step. | per recipe | via `index` |
 | `wizard` | Full-screen guided pipeline (welcome → persona → model → scope → review → live run). `--classic` for the old prompt flow. | per recipe | via `index` |
 | `sync` | Fetch new mail from a live account and index the delta, so a collection stays fresh instead of frozen at its export date. See [`SYNC.md`](SYNC.md). | small LLM (delta only) | no |
@@ -53,6 +54,22 @@ keep), never both.
 
 Every verb is invoked through the repo-root shim — `./mailrag <verb>` (there is no
 installed console command; Poetry stays `package-mode = false`).
+
+### `import` a mailbox export
+
+```bash
+./mailrag import export-001.zip --into ~/mail/exports/person --collection person
+./mailrag index --profile ~/mail/exports/person/person.profile.json
+```
+
+One mailbox gets one new directory and one collection. Mail labelled Spam, Trash
+or Chat is skipped (`--keep-all` imports it); the check uses Gmail's English
+label names, so read the skipped counts on a localised export. Gmail labels stay
+in the `.eml` header. Running it again, or with a newer export, adds only new mail.
+
+Any MCP client on the machine can search a collection once it is indexed, and
+backups (Time Machine, cloud backup) may keep copies after you delete it.
+
 
 ### `index` is incremental
 

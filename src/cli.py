@@ -13,6 +13,7 @@ import argparse
 import datetime
 import functools
 import os
+import shlex
 import sys
 
 from dotenv import load_dotenv
@@ -314,6 +315,36 @@ def _cmd_onboard(args):
         qdrant_url=args.qdrant_url,
     )
     print(report.one_line())
+    return 0
+
+
+def _cmd_import(args):
+    from src.ingest.mbox_import import DEFAULT_SKIP_LABELS, import_mbox
+
+    report = import_mbox(
+        args.sources,
+        args.into,
+        args.collection,
+        skip_labels=() if args.keep_all else DEFAULT_SKIP_LABELS,
+    )
+    print(
+        f"imported: {report.written} new, {report.already_present} already there, "
+        f"{report.unparseable} unreadable, {report.duplicates} repeated in the input"
+    )
+    if report.ignored_members:
+        print(f"ignored {report.ignored_members} zip member(s) that are not .mbox files")
+    if report.oddities["unsplit"]:
+        print(
+            f"{report.oddities['unsplit']} separator-like line(s) kept inside a message "
+            "(no blank line before them): check the export if mail seems missing"
+        )
+    if report.oddities["leading"]:
+        print(f"content before the first message dropped in {report.oddities['leading']} file(s)")
+    if report.qdrant_unchecked:
+        print("Qdrant not reachable: check no collection of this name exists before indexing")
+    skipped = ", ".join(f"{label} {n}" for label, n in sorted(report.skipped.items()))
+    print(f"skipped by label: {skipped or 'none'}")
+    print(f"next: mailrag index --profile {shlex.quote(report.profile_path)}")
     return 0
 
 
@@ -1007,6 +1038,17 @@ def _configure_sync(p):
     )
 
 
+def _configure_import(p):
+    p.add_argument("sources", nargs="+", help="mbox files, or zip files that contain them")
+    p.add_argument("--into", required=True, help="new directory that will hold this import")
+    p.add_argument("--collection", required=True, help="name of the collection for this mailbox")
+    p.add_argument(
+        "--keep-all",
+        action="store_true",
+        help="also import mail labelled Spam, Trash or Chat",
+    )
+
+
 def _add_verb(sub, name, configure, func, *, help, aliases=()):
     """Register a verb plus hidden aliases (old names) sharing one handler."""
     p = sub.add_parser(name, help=help)
@@ -1031,6 +1073,13 @@ def build_parser():
         _configure_onboard,
         _cmd_onboard,
         help="build a validated assistant from an .eml dir",
+    )
+    _add_verb(
+        sub,
+        "import",
+        _configure_import,
+        _cmd_import,
+        help="convert a mailbox export (mbox or zip) into a new collection's .eml folder",
     )
     _add_verb(
         sub,
