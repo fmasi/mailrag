@@ -25,6 +25,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 from contextlib import contextmanager
@@ -60,6 +61,9 @@ class DeletePlan:
     name: str
     qdrant_url: str
     in_qdrant: bool = False
+    url_given: bool = False  # the operator named the server, not a profile or a default
+    accounts_path: Optional[str] = None
+    profile_given: Optional[str] = None
     store: Optional[str] = None
     files: List[str] = field(default_factory=list)  # pass caches and scan reports
     imports: List[ImportDir] = field(default_factory=list)
@@ -77,6 +81,19 @@ class DeletePlan:
             or self.profiles
             or self.manifest
         )
+
+    def rerun(self) -> str:
+        """The command that finishes a run that stopped half way.
+
+        It names the server, because the profile that did may be gone by then,
+        and drops ``--profile`` once that file has been removed."""
+        args = ["mailrag", "collection", "delete", self.name, "--yes"]
+        args += ["--qdrant-url", self.qdrant_url]
+        if self.accounts_path:
+            args += ["--accounts", self.accounts_path]
+        if self.profile_given and os.path.exists(self.profile_given):
+            args += ["--profile", self.profile_given]
+        return shlex.join(args)
 
     def removals(self) -> List[str]:
         """What a run removes, in the order it removes it."""
@@ -175,13 +192,14 @@ def _scan_json(profile_path: str) -> str:
 class _Machine:
     """Every collection known here, and which files each one uses."""
 
-    def __init__(self, name: str, accounts: list):
+    def __init__(self, name: str, accounts: list, profile: Optional[str] = None):
         self.name = name
         self.manifest_dir = _manifest_dir()
         self.manifest = os.path.join(self.manifest_dir, f"{name}.json")
         self.manifest_data: dict = {}
         self.others: Set[str] = {a.collection for a in accounts}
         self.missing_profile: Optional[str] = None
+        self._recorded: Set[str] = set()  # collections with a manifest
         self._profiles: Dict[str, _Profile] = {}
         self._shared_files: Set[str] = set()
         self._shared_names: Set[str] = set()  # relative paths: only the file name is known
@@ -193,6 +211,8 @@ class _Machine:
             self._shared_roots += [p for p in (account.spool_root, account.path) if p]
         self._read_manifests()
         self._read_profile_dir()
+        if profile:
+            self._add_profile(profile, _read_json(profile))
         self._note_shared()
 
     def _read_manifests(self) -> None:
@@ -203,6 +223,8 @@ class _Machine:
                 continue  # a scan report or the like, not a manifest
             if "root" in data:  # `sync` setups keep the profile itself here
                 self._add_profile(path, data)
+            if os.path.basename(path) == f"{collection}.json":
+                self._recorded.add(collection)
             if collection == self.name:
                 if os.path.basename(path) == f"{self.name}.json":
                     self.manifest_data = data
@@ -260,6 +282,11 @@ class _Machine:
             if prof.data.get("root"):
                 self._shared_roots.append(prof.data["root"])
 
+    def without_records(self, collections: Iterable[str]) -> List[str]:
+        """Those with neither a manifest nor a profile: what they use is unknown."""
+        known = self._recorded.union(*(p.users for p in self._profiles.values()))
+        return sorted(set(collections) - known)
+
     def own_profiles(self) -> List[_Profile]:
         return [p for p in self._profiles.values() if p.users == {self.name}]
 
@@ -280,9 +307,15 @@ class _Machine:
 
 
 def plan_delete(
-    name: str, *, qdrant_url: Optional[str] = None, accounts_path: Optional[str] = None
+    name: str,
+    *,
+    qdrant_url: Optional[str] = None,
+    accounts_path: Optional[str] = None,
+    profile_path: Optional[str] = None,
 ) -> DeletePlan:
     """List what deleting *name* removes and what it cannot. Changes nothing.
+
+    ``profile_path`` adds a profile that no manifest or profile folder leads to.
 
     Raises:
         ValueError: when the delete must not go ahead: unsafe name, a sync account
@@ -292,13 +325,12 @@ def plan_delete(
     if not name or safe_dirname(name) != name:
         raise ValueError("collection name may only use letters, digits, '.', '_' and '-'")
     accounts = _accounts(accounts_path)
-    feeding = [a.id for a in accounts if _same_storage(a.collection, name)]
+    feeding = [a for a in accounts if _same_storage(a.collection, name)]
     if feeding:
-        raise ValueError(
-            f"sync account(s) {', '.join(feeding)} still feed {name!r} and would create it "
-            "again. Remove them from accounts.yaml first; nothing was deleted"
-        )
-    machine = _Machine(name, accounts)
+        raise ValueError(_feeding_message(name, feeding))
+    if profile_path:
+        profile_path = _check_profile(profile_path, name)
+    machine = _Machine(name, accounts, profile_path)
     own = machine.own_profiles()
     url = qdrant_url or _profile_url(own)
     in_qdrant, others = _ask_qdrant(url, name)
@@ -309,12 +341,16 @@ def plan_delete(
             "case or punctuation); nothing was deleted"
         )
 
-    plan = DeletePlan(name, url, in_qdrant)
+    plan = DeletePlan(
+        name,
+        url,
+        in_qdrant,
+        url_given=bool(qdrant_url),
+        accounts_path=accounts_path,
+        profile_given=profile_path,
+    )
     if not in_qdrant:
-        plan.kept.append(
-            f"no Qdrant collection {name!r} at {url}; if it is on another server, "
-            "pass --qdrant-url before deleting the rest"
-        )
+        plan.kept.append(f"no Qdrant collection {name!r} at {url}: it may be on another server")
     if machine.missing_profile:
         plan.kept.append(
             f"the recorded profile {machine.missing_profile} is missing: if its disk is not "
@@ -325,10 +361,35 @@ def plan_delete(
 
     _plan_store(plan)
     _plan_imports(plan, machine, own)
-    _plan_files(plan, machine, own)
+    _plan_files(plan, machine, own, machine.without_records(others))
     _plan_records(plan, machine, own)
     _plan_raw_mail(plan, machine, own)
     return plan
+
+
+def _feeding_message(name: str, accounts: list) -> str:
+    """The account entry can be the only pointer to these paths, so spell them out
+    before asking for its removal."""
+    lines = [f"a sync account still feeds {name!r} and would create it again; nothing was deleted."]
+    for a in accounts:
+        lines.append(f"  account {a.id}")
+        lines.append(f"    profile:    {a.profile or '(none)'}")
+        lines.append(f"    spool_root: {a.spool_root or '(none)'} (raw mail, never deleted here)")
+    lines.append("Note these paths, then remove the account from accounts.yaml and run again")
+    lines[-1] += " with --profile PATH." if any(a.profile for a in accounts) else "."
+    return "\n".join(lines)
+
+
+def _check_profile(path: str, name: str) -> str:
+    full = os.path.abspath(os.path.expanduser(path))
+    if not os.path.exists(full):
+        raise ValueError(
+            f"no such profile: {full}. If an earlier run already removed it, leave out "
+            "--profile; nothing was deleted"
+        )
+    if _read_json(full).get("collection") != name:
+        raise ValueError(f"{full} does not name collection {name!r}; nothing was deleted")
+    return full
 
 
 def _profile_url(own: List[_Profile]) -> str:
@@ -389,7 +450,9 @@ def _plan_imports(plan: DeletePlan, machine: _Machine, own: List[_Profile]) -> N
         plan.imports.append(ImportDir(directory, mail, profile if removable else None))
 
 
-def _plan_files(plan: DeletePlan, machine: _Machine, own: List[_Profile]) -> None:
+def _plan_files(
+    plan: DeletePlan, machine: _Machine, own: List[_Profile], unrecorded: List[str]
+) -> None:
     caches = [os.path.join(machine.manifest_dir, f"{plan.name}.pass.db")]
     scans = [_scan_json(p.path) for p in own]
     for prof in own:
@@ -403,13 +466,23 @@ def _plan_files(plan: DeletePlan, machine: _Machine, own: List[_Profile]) -> Non
     for item in plan.imports:
         caches.append(os.path.join(item.directory, f"{plan.name}.pass.db"))
         scans.append(_scan_json(os.path.join(item.directory, f"{plan.name}.profile.json")))
+    # Where mailrag itself puts this collection's cache. Anywhere else was chosen
+    # by hand, and may have been chosen for a collection we know nothing about.
+    default = {_key(os.path.join(machine.manifest_dir, f"{plan.name}.pass.db"))}
+    default |= {_key(os.path.join(i.directory, f"{plan.name}.pass.db")) for i in plan.imports}
     for base in dict.fromkeys(caches + scans):
+        in_doubt = bool(unrecorded) and base not in scans and _key(base) not in default
         related = [base] if base in scans else [base, *(base + s for s in _SQLITE_SIDECARS)]
         for path in related:
             if not os.path.lexists(path):
                 continue
             if machine.shares_file(base) or machine.shares_file(path):
                 plan.kept.append(f"{path}: another collection uses it")
+            elif in_doubt:
+                plan.kept.append(
+                    f"{path}: collection {unrecorded[0]!r} has no profile or manifest here, "
+                    "so it may use this pass cache too"
+                )
             elif not _is_file(path):
                 plan.kept.append(f"{path}: not a regular file, not followed")
             else:
@@ -455,6 +528,8 @@ def always_kept() -> List[str]:
         f"past queries in the MCP usage log ({log})",
         "Qdrant snapshots of the collection",
         "sync state rows (~/.mailrag/sync_state.db) of accounts that once fed it",
+        "an attachment store built with `attachments build --store PATH`",
+        "a scan report written with `scan --json PATH`",
         "backups: Time Machine, cloud backup, copies on other machines",
     ]
 
@@ -463,7 +538,18 @@ def always_kept() -> List[str]:
 
 
 def execute(plan: DeletePlan) -> None:
-    """Carry out *plan*. Stops at the first failure; running it again finishes."""
+    """Carry out *plan*. Stops at the first failure and says how to finish.
+
+    Raises:
+        ValueError: also when Qdrant does not have the collection and nobody said
+            which server to ask: deleting the records would hide where it lives.
+    """
+    if not plan.in_qdrant and not plan.url_given:
+        raise ValueError(
+            f"Qdrant at {plan.qdrant_url} has no collection {plan.name!r}; nothing was deleted. "
+            "If it is on another server, pass that server with --qdrant-url. If it was never "
+            f"indexed or is already gone, confirm with: {plan.rerun()}"
+        )
     with _import_locks(plan):
         if plan.in_qdrant:
             _drop_collection(plan)
@@ -481,8 +567,7 @@ def execute(plan: DeletePlan) -> None:
         except OSError as exc:
             raise ValueError(
                 f"stopped: could not remove {exc.filename or 'a file'} "
-                f"({exc.strerror or type(exc).__name__}). Fix that and run the same command "
-                "again to finish"
+                f"({exc.strerror or type(exc).__name__}). Fix that, then finish with: {plan.rerun()}"
             ) from exc
 
 
@@ -494,7 +579,7 @@ def _drop_collection(plan: DeletePlan) -> None:
     except Exception as exc:  # noqa: BLE001 - unconfirmed is treated as not done
         raise ValueError(
             f"Qdrant did not confirm the deletion ({type(exc).__name__}); no file was deleted. "
-            "Run the same command again"
+            f"Try again with: {plan.rerun()}"
         ) from exc
     if not gone:
         raise ValueError(f"Qdrant still has {plan.name!r}; no file was deleted")
@@ -638,9 +723,9 @@ def _rmdir_if_empty(path: str, *, dir_fd: Optional[int] = None) -> None:
             raise
 
 
-def render(plan: DeletePlan, *, done: bool) -> Iterable[str]:
+def render(plan: DeletePlan, *, dry_run: bool) -> Iterable[str]:
     """The report, one line at a time."""
-    yield f"{'removed' if done else 'would remove'}:"
+    yield f"{'would remove' if dry_run else 'removing'}:"
     for line in plan.removals() or ["nothing"]:
         yield f"  {line}"
     yield "not removed, look at these yourself:"

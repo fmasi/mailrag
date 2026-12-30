@@ -121,14 +121,21 @@ alone, and symlinks are never followed.
 - past queries in the MCP usage log (`~/.mailrag/mcp_usage.jsonl`);
 - Qdrant snapshots;
 - sync state rows of accounts that once fed the collection;
+- an attachment store built with `attachments build --store PATH`, and a scan report
+  written with `scan --json PATH`: neither path is recorded anywhere;
 - **backups**: Time Machine, cloud backup and other machines may keep copies of the
   mail and the index after you delete them here.
 
 **When it refuses**, deleting nothing:
 
 - Qdrant is unreachable;
-- a sync account still feeds the collection (sync would create it again): remove the
-  account from `accounts.yaml` first;
+- a sync account still feeds the collection (sync would create it again). The message
+  prints the account's profile and spool folder: note them, remove the account from
+  `accounts.yaml`, then pass the profile with `--profile PATH`, or it stays behind. The
+  spool is raw mail, so it is yours to delete;
+- `--yes` and the collection is not in Qdrant: it may be on another server. Pass
+  `--qdrant-url` to say which one to use, or to confirm it is already gone;
+- `--profile` names a file that is missing or belongs to another collection;
 - the name is not a plain folder name, or differs from another collection's only by
   case or punctuation, so the two could share files;
 - another collection's profile or manifest is missing or unreadable, so there is no
@@ -136,7 +143,9 @@ alone, and symlinks are never followed.
 - an import into the collection's folder is running.
 
 A file another collection's profile, manifest or sync account uses is kept and listed.
-If a run stops half way, run the same command again: it finishes the rest.
+So is a pass cache outside its default place when Qdrant holds a collection with no
+profile or manifest on this machine, since that one may use it. If a run stops half
+way, the error prints the exact command that finishes the rest.
 
 Use the same `RAG_ATTACH_STORE`, `MAILRAG_HOME` and `MAILRAG_PROFILE_DIR` as when the
 collection was built, and `--accounts` if your `accounts.yaml` is elsewhere, or their

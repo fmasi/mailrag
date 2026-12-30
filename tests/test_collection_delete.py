@@ -2,6 +2,7 @@ import fcntl
 import io
 import json
 import os
+import shlex
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -114,9 +115,9 @@ class DeleteCase(unittest.TestCase):
             os.path.join(base, n) for base, dirs, files in os.walk(self.tmp) for n in dirs + files
         )
 
-    def refused(self, pattern, name="person"):
+    def refused(self, pattern, name="person", args=()):
         before, names = self.snapshot(), set(self.qdrant.names)
-        code, text = self.run_cli(name, "--yes")
+        code, text = self.run_cli(name, "--yes", *args)
         self.assertEqual(code, 1)
         self.assertRegex(text, pattern)
         self.assertEqual((self.snapshot(), self.qdrant.names), (before, names))
@@ -135,13 +136,16 @@ class DeleteTest(DeleteCase):
         self.assertIn("--yes", text)
         for never in ("original export", "usage log", "snapshots", "sync state", "Time Machine"):
             self.assertIn(never, text)
+        for never in ("attachments build --store", "scan --json"):
+            self.assertIn(never, text)
 
     def test_yes_removes_an_import_completely_and_nothing_of_the_neighbour(self):
         self.imported()
         self.imported("work", "other")
         code, text = self.run_cli("person", "--yes")
         self.assertEqual((code, self.qdrant.names), (0, {"work"}))
-        self.assertIn("removed:", text)
+        self.assertIn("removing:", text)
+        self.assertIn("done:", text)
         for gone in (("out",), ("home", "person.json"), ("stores", "person")):
             self.assertFalse(self.exists(*gone), gone)
         for stays in (
@@ -164,6 +168,7 @@ class DeleteTest(DeleteCase):
         self.assertEqual(os.listdir(self.path("home")), [])
 
     def test_profile_found_by_directory_and_sync_style_manifest(self):
+        self.qdrant.names = {"person"}
         self.profile("profiles/p.profile.json", "person", pass2_cache=self.write("c.db"))
         # One file as both profile and manifest, the way docs/SYNC.md sets it up.
         both = self.profile("home/person.json", "person")
@@ -212,9 +217,35 @@ class RefusalTest(DeleteCase):
             self.refused("still has")
 
     def test_sync_account_feeds_it(self):
-        self.imported()
+        """The account may be the only pointer to these paths, so they are printed."""
+        prof = self.profile("elsewhere/p.json", "person")
+        self.accounts(collection="person", profile=prof, spool_root=self.path("spool"))
+        self.refused("still feeds")
+        text = self.run_cli("person")[1]
+        for needed in ("acct", prof, self.path("spool"), "--profile PATH"):
+            self.assertIn(needed, text)
+        self.accounts()
+        self.assertEqual(self.run_cli("person", "--yes", "--profile", prof)[0], 0)
+        self.assertFalse(os.path.exists(prof))
+
+    def test_sync_account_without_a_profile(self):
         self.accounts(collection="person")
-        self.refused("acct still feed")
+        self.assertNotIn("--profile PATH", self.run_cli("person")[1])
+
+    def test_given_profile_must_exist_and_name_the_collection(self):
+        self.imported()
+        self.profile("elsewhere/w.json", "work")
+        self.write("elsewhere/none.json", "{}")
+        for name, why in (("w", "does not name"), ("none", "does not name"), ("x", "no such")):
+            self.refused(why, args=("--profile", self.path("elsewhere", f"{name}.json")))
+
+    def test_not_in_qdrant_needs_an_explicit_url(self):
+        self.imported()
+        self.qdrant.names.discard("person")
+        self.refused("has no collection 'person'")
+        code, _ = self.run_cli("person", "--yes", "--qdrant-url", "http://q.test:1")
+        self.assertEqual(code, 0)
+        self.assertFalse(self.exists("out"))
 
     def test_broken_accounts_file_does_not_leak(self):
         self.write("userhome/.mailrag/accounts.yaml", "accounts: [login: secret-value\n")
@@ -245,6 +276,24 @@ class RefusalTest(DeleteCase):
 
 
 class SharedTest(DeleteCase):
+    def test_cache_stays_when_a_collection_has_no_records(self):
+        """Its profile was never registered, so it may use the same cache."""
+        self.profile("profiles/p.profile.json", "person", pass2_cache=self.write("shared.db"))
+        self.write("shared.db-wal")
+        self.write("home/person.pass.db")
+        # A scan report names a collection but says nothing about its files.
+        self.dump("home/w.scan.json", {"collection": "work"})
+        text = self.run_cli("person", "--yes")[1]
+        self.assertIn("'work' has no profile or manifest", text)
+        self.assertTrue(self.exists("shared.db") and self.exists("shared.db-wal"))
+        self.assertFalse(self.exists("home", "person.pass.db"))
+
+    def test_hand_placed_cache_goes_when_every_collection_has_records(self):
+        self.profile("profiles/p.profile.json", "person", pass2_cache=self.write("own.db"))
+        self.dump("home/work.json", {"collection": "work"})
+        self.run_cli("person", "--yes")
+        self.assertFalse(self.exists("own.db"))
+
     def test_shared_pass_cache_stays(self):
         cache = self.write("shared.db")
         self.write("shared.db-wal")
@@ -291,6 +340,7 @@ class SharedTest(DeleteCase):
         self.assertIn("reads mail in or around", self.run_cli("person", "--yes")[1])
         self.assertTrue(self.exists("out", "eml", "2026", "01", MAIL))
         self.imported()
+        self.qdrant.names.add("person")
         self.accounts()
         self.profile("profiles/w.profile.json", "work", root=self.tmp)
         self.run_cli("person", "--yes")
@@ -353,6 +403,7 @@ class RawMailTest(DeleteCase):
         self.assertTrue(self.exists("moved", "2026", "01", MAIL))
 
     def test_symlinked_store_cache_and_profile_stay(self):
+        self.qdrant.names = {"person"}
         real = self.profile("real/p.json", "person", pass2_cache=self.path("cache.db"))
         os.symlink(real, self.path("profiles", "p.profile.json"))
         os.symlink(self.write("real/cache.db"), self.path("cache.db"))
@@ -379,11 +430,15 @@ class StoreTest(DeleteCase):
 
 class RepeatTest(DeleteCase):
     def test_stopping_at_any_file_can_be_finished_by_a_second_run(self):
-        """Fail at the 1st, 2nd, ... removal in turn; a second run must finish."""
+        """Fail at the 1st, 2nd, ... removal in turn; the printed command must finish."""
+        url = "http://q.test:9"
         real = cd._unlink
         failures = 0
         for stop_at in range(1, 100):
             self.imported()
+            prof = self.path("out", "person.profile.json")
+            self.dump("out/person.profile.json", {**json.load(open(prof)), "qdrant_url": url})
+            extra = self.profile("else where/p.json", "person", qdrant_url=url)
             self.qdrant.names.add("person")
             calls = 0
 
@@ -396,16 +451,29 @@ class RepeatTest(DeleteCase):
                 real(path)
 
             with mock.patch.object(cd, "_unlink", flaky):
-                code, text = self.run_cli("person", "--yes")
+                code, text = self.run_cli("person", "--yes", "--profile", extra)
             if code == 0:
                 break
             failures += 1
-            self.assertIn("again to finish", text)
             self.assertTrue(self.exists("home", "person.json"))
-            self.assertEqual(self.run_cli("person", "--yes")[0], 0)
+            command = shlex.split(text.split("finish with: ")[1])
+            self.assertEqual(command[:4], ["mailrag", "collection", "delete", "person"])
+            self.assertEqual("--profile" in command, os.path.exists(extra))
+            self.assertEqual(self.run_cli(*command[3:])[0], 0)
+            self.client.assert_called_with(url)
             mail = [p for p in self.snapshot() if p.endswith((".eml", ".db", ".json"))]
             self.assertEqual(mail, [], f"stopped at removal {stop_at}")
         self.assertGreaterEqual(failures, 7)
+
+    def test_plan_is_printed_before_anything_goes(self):
+        self.imported()
+        with mock.patch.object(cd, "execute", side_effect=KeyboardInterrupt):
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                with mock.patch.object(cli, "load_dotenv"), self.assertRaises(KeyboardInterrupt):
+                    cli.main(["collection", "delete", "person", "--yes"])
+        self.assertIn("removing:", out.getvalue())
+        self.assertIn("2 message(s)", out.getvalue())
+        self.assertNotIn("done:", out.getvalue())
 
     def test_qdrant_goes_first(self):
         self.imported()
