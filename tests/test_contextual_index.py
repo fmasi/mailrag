@@ -282,6 +282,48 @@ class TestIncrementalAppend(unittest.TestCase):
             )
         return upserted, res, ensure, ensure_idx, delete
 
+    def test_a_model_that_cannot_load_leaves_the_collection_alone(self):
+        """`mailrag index` passes a lazy embedder. If its weights turn out to be
+        missing, that must surface before recreate drops the collection and before
+        an append deletes the points it was going to replace."""
+        from src.ingest.embedder import BgeM3Embedder
+
+        flag = mock.Mock()
+        flag.BGEM3FlagModel.side_effect = OSError("weights missing")
+        for recreate in (True, False):
+            with (
+                self.subTest(recreate=recreate),
+                mock.patch.dict(sys.modules, {"FlagEmbedding": flag}),
+                mock.patch("src.indexing.contextual_index.hq") as hq,
+            ):
+                hq.has_legacy_points.return_value = False
+                hq.collection_policy.return_value = None
+                with self.assertRaisesRegex(OSError, "weights missing"):
+                    build_contextual_index(
+                        [_email("a real business email about the plan")],
+                        collection="t",
+                        embedder=BgeM3Embedder(device="mps", lazy=True),
+                        apply_noise_filter=False,
+                        recreate=recreate,
+                    )
+                hq.ensure_hybrid_collection.assert_not_called()
+                hq.delete_by_message_keys.assert_not_called()
+
+    def test_an_embedder_without_load_still_indexes(self):
+        class Minimal:
+            def encode(self, texts, batch_size=32, max_length=512):
+                return [[0.1] * 1024 for _ in texts], [{"7": 0.9} for _ in texts]
+
+        with mock.patch("src.indexing.contextual_index.hq") as hq:
+            hq.has_legacy_points.return_value = False
+            res = build_contextual_index(
+                [_email("a real business email about the plan")],
+                collection="t",
+                embedder=Minimal(),
+                apply_noise_filter=False,
+            )
+        self.assertEqual(res.chunks, 1)
+
     def test_same_email_yields_the_same_point_ids_across_runs(self):
         body = "the quarterly plan and the budget for the coming year"
         first, _, _, _, _ = self._build([_email(body)], recreate=False)

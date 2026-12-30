@@ -52,15 +52,22 @@ class BgeM3Embedder:
         use_fp16: bool = True,
         lazy: bool = False,
     ):
-        """``lazy=True`` defers loading the weights (~2 GB) to the first ``encode``.
-
-        For callers that do long work between building the embedder and using it.
+        """``lazy=True`` defers loading the weights (~2 GB) to ``load`` or the first
+        ``encode``, for callers that do long work before they need the model.
         """
         self.name = model_name
         self._device = device
         self._use_fp16 = use_fp16
         if not lazy:
-            _ = self.model
+            self.load()
+
+    def load(self) -> None:
+        """Load the weights now, if they are not loaded yet.
+
+        Call it before a step that cannot be undone, so that missing or broken
+        weights fail first.
+        """
+        _ = self.model
 
     @cached_property
     def model(self) -> Any:

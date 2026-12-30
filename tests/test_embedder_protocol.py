@@ -50,6 +50,13 @@ class TestBgeM3LazyLoading(unittest.TestCase):
             "BAAI/bge-m3", use_fp16=True, devices="mps"
         )
 
+    def test_load_fetches_the_weights_once(self):
+        emb = BgeM3Embedder(device="mps", lazy=True)
+        emb.load()
+        emb.load()
+        emb.encode(["a"])
+        self.flag.BGEM3FlagModel.assert_called_once()
+
     def test_lazy_without_a_device_picks_one_when_loading(self):
         with patch("src.ingest.device.pick_device", return_value="cuda") as pick:
             emb = BgeM3Embedder(lazy=True)

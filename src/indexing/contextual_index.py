@@ -224,6 +224,13 @@ def build_contextual_index(
     # caller believed it had been indexed (found in review of #101).
     surviving_keys = frozenset(k for k in (n.metadata.get("message_key") for n in nodes) if k)
 
+    # 5c. Load a lazy embedder before anything below touches the collection:
+    # recreate drops it and an append deletes the old points, so a model that
+    # cannot load has to fail here, with the existing index intact.
+    load = getattr(embedder, "load", None)
+    if callable(load):
+        load()
+
     # 6. Prepare the Qdrant collection. Size it from the embedder so a non-bge-m3
     # embedder (e.g. a NIM at 2048-d) gets a correctly-sized collection (default
     # 1024 for a minimal duck-typed embedder). A dense-only embedder

@@ -39,10 +39,9 @@ def embed_max_length(
 def embed_batch_size(max_length: int) -> int:
     """Texts per bge-m3 forward pass for a given token ceiling.
 
-    32 is right up to 512 tokens. Above that, a batch of 32 costs more memory AND
-    runs slower on Apple Silicon (peak roughly 5.6 -> 3.9 GB at 768 tokens and
-    9.6 -> 4.7 GB at 1280, `docs/CLAIMS.md` P5), so the batch shrinks as the texts
-    grow. The vectors are the same to within fp16 rounding.
+    32 is right up to 512 tokens. Above that its memory peak grows quickly with
+    the length (on Apple Silicon, small samples: `docs/CLAIMS.md` P5), so the batch
+    shrinks as the texts get longer.
     """
     if max_length <= 512:
         return 32
