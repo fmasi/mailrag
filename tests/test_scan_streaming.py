@@ -3,6 +3,8 @@
 The windows must give the vectors one ``encode`` call over every body would give.
 """
 
+import contextlib
+import io
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -20,11 +22,13 @@ class _PaddingEmbedder:
 
     def __init__(self):
         self.call_sizes = []
+        self.max_lengths = set()
 
-    def token_lengths(self, texts, max_length=512):
+    def token_lengths(self, texts, max_length=None):
+        self.max_lengths.add(max_length)
         return np.array([min(len(t.split()), max_length) for t in texts])
 
-    def encode(self, texts, batch_size=32, max_length=512):
+    def encode(self, texts, batch_size=32, max_length=None):
         self.call_sizes.append(len(texts))
         lengths = self.token_lengths(texts, max_length)
         order = np.argsort(-lengths)
@@ -47,18 +51,24 @@ class TestStreamedEmbedding(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_windows_give_exactly_the_single_call_vectors(self):
-        single, _ = _PaddingEmbedder().encode(self.bodies, batch_size=32)
+        single, _ = _PaddingEmbedder().encode(self.bodies, batch_size=32, max_length=512)
         embedder = _PaddingEmbedder()
-        streamed = explore._embed_bodies(embedder, self.bodies, 32)
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            streamed = explore._embed_bodies(embedder, self.bodies, 32)
         np.testing.assert_array_equal(streamed, single)
         self.assertEqual(streamed.dtype, np.float16)  # not widened mailbox-wide
         self.assertEqual(embedder.call_sizes, [128] * 7 + [104])
+        self.assertEqual(embedder.max_lengths, {512})  # lengths and texts cut alike
+        self.assertEqual(
+            printed.getvalue().splitlines(),
+            [f"scan: embedding window {i} of 8" for i in range(1, 9)],
+        )
 
     def test_a_mailbox_of_one_window_is_one_call(self):
         embedder = mock.Mock()
         embedder.encode.return_value = (np.zeros((128, 2)), [{}] * 128)
         explore._embed_bodies(embedder, self.bodies[:128], 32)
-        embedder.encode.assert_called_once_with(self.bodies[:128], batch_size=32)
+        embedder.encode.assert_called_once_with(self.bodies[:128], batch_size=32, max_length=512)
         embedder.token_lengths.assert_not_called()
 
     def test_thread_vectors_are_the_float64_mean_of_their_emails(self):
@@ -73,7 +83,7 @@ class TestStreamedEmbedding(unittest.TestCase):
 
         with mock.patch("src.pipeline.explore.BgeM3Embedder", return_value=Embedder()):
             got = explore._fresh_thread_vectors(emails, threads)
-        dense = np.asarray(Embedder().encode(self.bodies)[0], dtype=float)
+        dense = np.asarray(Embedder().encode(self.bodies, max_length=512)[0], dtype=float)
         for tid, idxs in threads.items():
             np.testing.assert_array_equal(got[tid], dense[idxs].mean(axis=0))
             self.assertEqual(got[tid].dtype, np.float64)

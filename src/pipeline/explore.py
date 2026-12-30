@@ -96,6 +96,10 @@ def _load_emails(paths):
 # batch (FlagEmbedding probes for a batch size that fits), so 32 costs about 3%.
 _BATCHES_PER_WINDOW = 32
 
+# Tokens of each body a scan looks at. The lengths that order the windows must be
+# cut at the same point as the texts, so both calls below get this value.
+_SCAN_MAX_LENGTH = 512
+
 
 def _embed_bodies(embedder, bodies: List[str], batch_size: int) -> np.ndarray:
     """Dense vector per body, equal to one ``encode`` call over all of them.
@@ -106,23 +110,29 @@ def _embed_bodies(embedder, bodies: List[str], batch_size: int) -> np.ndarray:
     A vector depends (in the last fp16 bits) on the padding of the batch it was
     computed in, and ``encode`` batches texts longest first. The windows therefore
     follow that same order over the whole mailbox, so that every batch holds the
-    texts it would have held in the single call.
+    texts it would have held in the single call. The exception is a machine short of
+    memory: FlagEmbedding then shrinks the batch, and it now decides that per window
+    rather than once for the mailbox, so last-bit differences are possible there.
     """
     window = batch_size * _BATCHES_PER_WINDOW
     if len(bodies) <= window:
-        dense, _ = embedder.encode(bodies, batch_size=batch_size)
+        dense, _ = embedder.encode(bodies, batch_size=batch_size, max_length=_SCAN_MAX_LENGTH)
         return np.asarray(dense)
 
-    neg_lengths = -embedder.token_lengths(bodies)
+    neg_lengths = -embedder.token_lengths(bodies, max_length=_SCAN_MAX_LENGTH)
     order = np.argsort(neg_lengths)
     out = None
-    for start in range(0, len(bodies), window):
+    starts = range(0, len(bodies), window)
+    for number, start in enumerate(starts, 1):
+        print(f"scan: embedding window {number} of {len(starts)}", flush=True)
         rows = order[start : start + window]
         # ``encode`` sorts the window again, and argsort shuffles texts of equal
         # length. Place each text where that shuffle puts it back in ``order``.
         placed = np.empty_like(rows)
         placed[np.argsort(neg_lengths[rows])] = rows
-        dense, _ = embedder.encode([bodies[i] for i in placed], batch_size=batch_size)
+        dense, _ = embedder.encode(
+            [bodies[i] for i in placed], batch_size=batch_size, max_length=_SCAN_MAX_LENGTH
+        )
         dense = np.asarray(dense)
         if out is None:
             out = np.empty((len(bodies), dense.shape[1]), dtype=dense.dtype)
