@@ -329,8 +329,12 @@ def _cmd_import(args):
     )
     print(
         f"imported: {report.written} new, {report.already_present} already there, "
-        f"{report.unparseable} unreadable"
+        f"{report.unparseable} unreadable, {report.duplicates} repeated in the input"
     )
+    if report.ignored_members:
+        print(f"ignored {report.ignored_members} zip member(s) that are not .mbox files")
+    if report.qdrant_unchecked:
+        print("Qdrant not reachable: check no collection of this name exists before indexing")
     skipped = ", ".join(f"{label} {n}" for label, n in sorted(report.skipped.items()))
     print(f"skipped by label: {skipped or 'none'}")
     print(f"next: mailrag index --profile {shlex.quote(report.profile_path)}")

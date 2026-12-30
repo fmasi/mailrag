@@ -43,6 +43,17 @@ class SplitTest(unittest.TestCase):
     def test_not_an_mbox_yields_nothing(self):
         self.assertEqual(list(mi.iter_mbox_messages(io.BytesIO(b"just text\n"))), [])
 
+    def test_prose_does_not_split_and_no_blank_line_is_needed(self):
+        data = mbox(message(1, body="x\n\nFrom January to March 2024"))
+        data += b"From 9@xxx Mon Jan 05 10:00:00 2026\n" + message(2).encode()
+        first, second = mi.iter_mbox_messages(io.BytesIO(data))
+        self.assertIn(b"From January to March 2024", first)
+        self.assertIn(b"<2@example.test>", second)
+
+    def test_odd_label_headers_do_not_raise(self):
+        self.assertEqual(mi.gmail_labels(b"X-Gmail-Labels: =?UTF-8?Q?a=0Ab?=\n\n"), ["a b"])
+        self.assertTrue(mi.gmail_labels(b"X-Gmail-Labels: " + b"a" * 200000 + b"\n\n"))
+
     def test_labels(self):
         self.assertEqual(
             mi.gmail_labels(b'X-Gmail-Labels: Inbox,"a, b",\n Spam\n\nx'), ["Inbox", "a, b", "Spam"]
@@ -62,6 +73,13 @@ class ImportTest(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.in_qdrant = self.patch("_in_qdrant", return_value=False)
+        self.accounts = self.patch("_sync_accounts", return_value=[])
+
+    def patch(self, name, **kw):
+        patcher = mock.patch.object(mi, name, **kw)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
 
     def path(self, *parts):
         return os.path.join(self.tmp, *parts)
@@ -114,7 +132,7 @@ class ImportTest(unittest.TestCase):
         mi.import_mbox([src], self.path("out"), "person")
         with self.assertRaisesRegex(ValueError, "another collection"):
             mi.import_mbox([src], self.path("out"), "someone")
-        with self.assertRaisesRegex(ValueError, "another profile"):
+        with self.assertRaisesRegex(ValueError, "already in use"):
             mi.import_mbox([src], self.path("elsewhere"), "person")
 
     def test_refuses_bad_names_and_inputs(self):
@@ -126,8 +144,79 @@ class ImportTest(unittest.TestCase):
         empty = self.path("empty.zip")
         with zipfile.ZipFile(empty, "w") as z:
             z.writestr("a.txt", "x")
-        with self.assertRaisesRegex(ValueError, "no .mbox"):
+        with self.assertRaisesRegex(ValueError, "no mail found"):
             mi.import_mbox([empty], self.path("out"), "person")
+
+    def source(self, *messages):
+        return self.write("a.mbox", mbox(*(messages or (message(1),))))
+
+    def refused(self, pattern, into="out", name="person"):
+        with self.assertRaisesRegex(ValueError, pattern):
+            mi.import_mbox([self.source()], self.path(into), name)
+
+    def test_refuses_a_name_held_by_a_manifest_an_account_or_qdrant(self):
+        os.makedirs(self.path("home"))
+        self.write("home/onboarded.json", b'{"collection": "onboarded"}')
+        self.refused("already in use", name="Onboarded")
+        self.accounts.return_value = [mock.Mock(collection="work", spool_root=None)]
+        self.refused("already in use", name="work")
+        self.in_qdrant.return_value = True
+        self.refused("Qdrant already has")
+
+    def test_names_differing_only_by_case_collide(self):
+        mi.import_mbox([self.source()], self.path("out"), "person")
+        self.refused("already in use", into="other", name="Person")
+
+    def test_refuses_to_nest_inside_another_import_or_corpus(self):
+        mi.import_mbox([self.source()], self.path("out"), "person")
+        self.refused("inside another import", into="out/eml/n", name="second")
+        os.makedirs(self.path("profiles"))
+        CorpusProfile(root=self.path("shared"), collection="work").save(
+            self.path("profiles", "w.profile.json")
+        )
+        self.refused("overlaps", into="shared/p", name="third")
+
+    def test_moved_directory_gets_its_paths_updated(self):
+        mi.import_mbox([self.source()], self.path("out"), "person")
+        os.rename(self.path("out"), self.path("moved"))
+        mi.import_mbox([self.source()], self.path("moved"), "person")
+        self.assertEqual(
+            CorpusProfile.load(self.path("moved", "person.profile.json")).root,
+            self.path("moved", "eml"),
+        )
+        self.assertEqual(mi.read_marker(self.path("moved"))["directory"], self.path("moved"))
+
+    def test_interrupted_run_already_owns_its_name_and_can_resume(self):
+        with mock.patch.object(mi, "_take", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                mi.import_mbox([self.source()], self.path("out"), "person")
+        self.refused("already in use", into="other")
+        self.assertEqual(mi.import_mbox([self.source()], self.path("out"), "person").written, 1)
+
+    def test_second_import_into_the_same_directory_is_refused(self):
+        with mi._locked(self.path("out")):
+            self.refused("another import is running")
+
+    def test_reports_repeats_and_ignored_members(self):
+        src = self.path("e.zip")
+        with zipfile.ZipFile(src, "w") as z:
+            z.writestr("a.mbox", mbox(message(1), message(1)))
+            z.writestr("b.mbox/mbox", "x")
+        report = mi.import_mbox([src], self.path("out"), "person")
+        self.assertEqual((report.written, report.duplicates, report.ignored_members), (1, 1, 1))
+
+    def test_non_mbox_and_corrupt_zip_are_errors(self):
+        for name, data in (("x.tgz", b"\x1f\x8b junk"), ("bad.zip", None)):
+            if data is None:
+                with zipfile.ZipFile(self.path(name), "w") as z:
+                    z.writestr("a.mbox", "x" * 100)
+                with open(self.path(name), "r+b") as fh:
+                    fh.seek(50)
+                    fh.write(b"yy")
+            else:
+                self.write(name, data)
+            with self.assertRaises(ValueError):
+                mi.import_mbox([self.path(name)], self.path(name + "-out"), name.split(".")[0])
 
     def test_cli_prints_counts_only(self):
         from src import cli
