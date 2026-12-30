@@ -13,6 +13,7 @@ from typing import Callable, Dict, Iterable, List, Optional
 from src.data.blacklist import file_sha256
 from src.data.identity import email_identity
 from src.llm.cache import Pass2Cache
+from src.llm.pool import SweepPool
 
 
 def _identity_from(email: Dict):
@@ -176,6 +177,35 @@ def process_file(
         return outcome
 
 
+def _save_in_flight(pool: SweepPool, save: Callable) -> None:
+    """After an interrupt: save the calls already in flight, starting no new one.
+
+    They are paid for (or minutes of local GPU), so the first Ctrl-C waits for
+    them; the client's own timeout bounds that wait. A second Ctrl-C stops
+    waiting and saves only what has already come back.
+    """
+
+    def _drain(wait: bool) -> None:
+        for landed in pool.results(wait=wait):
+            if landed.error is None:
+                try:
+                    save(landed)
+                except Exception as exc:  # one bad record must not lose the others
+                    print(f"  pass2 could not save a result: {type(exc).__name__}")
+            pool.settle()
+
+    try:
+        print(
+            "\n  pass2: interrupted; no new model calls. Saving the calls in flight "
+            "(Ctrl-C again to quit without waiting for them)",
+            flush=True,
+        )
+        _drain(wait=True)
+    except KeyboardInterrupt:
+        _drain(wait=False)
+    print("  pass2: finished results are saved; run the same command to carry on", flush=True)
+
+
 def run_pass(
     paths: Iterable[str],
     cache: Pass2Cache,
@@ -197,6 +227,13 @@ def run_pass(
     When *workers* > 1, load+summarize (network-bound LLM calls) run in a thread
     pool with that many in-flight requests; all SQLite cache reads/writes stay on
     the calling thread so the single connection is never touched concurrently.
+
+    Ctrl-C stops the sweep and propagates as ``KeyboardInterrupt``: queued files are
+    never sent to the model, and every finished result is in the cache, so a rerun
+    skips it. With *workers* > 1 the calls in flight are waited for and saved too
+    (a second Ctrl-C gives up on them); those are not reported to *on_outcome*, and
+    the next run reports them as ``"cached"``.  With one worker the single call in
+    flight is dropped.
 
     *on_outcome* is called as ``on_outcome(path, outcome)`` for every path, with
     outcome in ``{"cached", "done", "error", "unavailable"}``. When the sweep stops early on an
@@ -265,10 +302,8 @@ def run_pass(
             )
 
     if workers and workers > 1:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
         # Split cached vs. todo on this thread (serial cache.has), then fan the
-        # LLM work out; cache.put happens here as each future lands.
+        # LLM work out; cache.put happens here as each result lands.
         todo = []
         for path in paths:
             cur_sha = sha_of.get(path)
@@ -287,44 +322,56 @@ def run_pass(
                 todo.append((path, cur_sha))
 
         def _work(item):
-            path, sha = item
-            email = load_email(path)
+            email = load_email(item[0])
+            pool.check()  # an interrupt while loading must not start a model call
             record = summarize(email)
-            mid, chash = _identity_from(email)
-            return path, sha, record, mid, chash
+            return (record, *_identity_from(email))
 
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(_work, item): item for item in todo}
-            streak, stopped = 0, False
-            limit_streak = max(
-                _MAX_CONSECUTIVE_UNAVAILABLE, workers + 1
-            )  # in-flight calls fail together
-            for fut in as_completed(futures):
-                if fut.cancelled():
-                    continue
+        def _save(landed) -> None:
+            record, mid, chash = landed.value
+            cache.put(
+                landed.item[1],
+                record,
+                message_id=mid,
+                content_sha256=chash,
+                **_prov_kwargs(model, provenance),
+            )
+
+        pool = SweepPool(_work, todo, workers)
+        streak, stopped, attempted = 0, False, 0
+        limit_streak = max(
+            _MAX_CONSECUTIVE_UNAVAILABLE, workers + 1
+        )  # in-flight calls fail together
+        try:
+            pool.start()
+            for landed in pool.results():
+                path = landed.item[0]
+                outcome = "done"
                 try:
-                    path, sha, record, mid, chash = fut.result()
-                    cache.put(
-                        sha,
-                        record,
-                        message_id=mid,
-                        content_sha256=chash,
-                        **_prov_kwargs(model, provenance),
-                    )
-                    _record(path, "done")
-                    streak = 0
+                    if landed.error is not None:
+                        raise landed.error
+                    _save(landed)
                 except Exception as exc:  # leave uncached so a rerun retries it
                     outcome = classify_failure(exc)
-                    print(f"  pass2 {outcome} on {futures[fut][0]}: {exc}")
-                    _record(futures[fut][0], outcome)
-                    streak = streak + 1 if outcome == "unavailable" else 0
-                    if not stopped and (getattr(outcome, "stop", False) or streak >= limit_streak):
-                        stopped = True
-                        for other in futures:
-                            other.cancel()  # queued work never starts; running calls finish
+                    print(f"  pass2 {outcome} on {path}: {exc}")
+                # Settled only once saved: an interrupt before this line leaves the
+                # result in the pool, and _save_in_flight picks it up.
+                pool.settle()
+                attempted += 1
+                _record(path, outcome)
+                streak = streak + 1 if outcome == "unavailable" else 0
+                if getattr(outcome, "stop", False) or streak >= limit_streak:
+                    stopped = True
+                    pool.stop()  # queued work never starts; running calls finish
                 _tick()
+        except BaseException:  # Ctrl-C, or a caller's on_outcome that raised
+            pool.stop()
+            if bar is not None:
+                bar.close()
+            _save_in_flight(pool, _save)
+            raise
         if stopped:
-            counts["unattempted"] = sum(1 for f in futures if f.cancelled())
+            counts["unattempted"] = len(todo) - attempted
             print(
                 "  pass2: endpoint unavailable; stopped the sweep, "
                 f"{counts['unattempted']} file(s) not attempted and left pending"
