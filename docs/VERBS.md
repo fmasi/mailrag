@@ -1,8 +1,8 @@
 # Verbs & Personas
 
 `mailrag` cleans and indexes an email corpus through a small set of **verbs**. They
-sit on **two axes**, and — this is the key thing — **only `index` ever deletes
-anything.** Everything before it tags, measures, judges, or looks; the raw `.eml`
+sit on **two axes**, and — this is the key thing — **only `index` ever drops
+mail.** (`collection delete`, below, removes a whole collection.) Everything before it tags, measures, judges, or looks; the raw `.eml`
 files on disk make every drop reversible.
 
 - **Scope** — *which* mail is even in play (`scope`).
@@ -51,6 +51,7 @@ keep), never both.
 | `usage` | Report which MCP tools agents actually call and what they cost, from the usage log (`$MAILRAG_MCP_USAGE_LOG`). | free | no |
 | `mcp` | Run the stdio MCP server over an indexed collection, so any agent can query it. See [`MCP_SERVER.md`](MCP_SERVER.md). | — | no |
 | `attachments` | `build` / `list` / `get` an email's attachments (extract + OCR text). See [`SETUP.md § 9`](SETUP.md#9-attachment-extraction). | free · OCR LLM | no |
+| `collection` | `delete <name>`: remove a collection and the files only it uses. A dry run unless you pass `--yes`. See [below](#collection-delete-removes-a-whole-collection). | free | the collection |
 
 Every verb is invoked through the repo-root shim — `./mailrag <verb>` (there is no
 installed console command; Poetry stays `package-mode = false`).
@@ -110,6 +111,63 @@ re-embed. This is the foundation continuous sync builds on
 > Older verb names still work for one release as hidden aliases:
 > `select→scope`, `profile→measure`, `pass1→tag`, `explore→scan`, `pass2→summarize`,
 > `build→index`, `query→ask`.
+
+### `collection delete` removes a whole collection
+
+```bash
+./mailrag collection delete person         # dry run: what would go, what cannot
+./mailrag collection delete person --yes   # do it
+```
+
+**Why you may want this.** Any MCP client on the machine can search any collection
+in Qdrant. A mailbox you no longer need stays readable to all of them until its
+collection is deleted.
+
+**What goes**, in this order: the Qdrant collection; its attachment store; its pass
+caches and scan reports; mail that `mailrag import` converted for it; the profiles
+that name only this collection; its manifest (`~/.mailrag/<name>.json`).
+
+**Raw mail.** `.eml` files are removed only from a folder `mailrag import` created:
+its `.mailrag-import.json` marker must name this collection and the folder's own real
+path. Only files the importer wrote are removed. Any other raw mail is listed and left
+alone, and symlinks are never followed.
+
+**What it cannot remove**, and lists every time:
+
+- the original export files (mbox, zip);
+- past queries in the MCP usage log (`~/.mailrag/mcp_usage.jsonl`);
+- Qdrant snapshots;
+- sync state rows of accounts that once fed the collection;
+- an attachment store built with `attachments build --store PATH`, and a scan report
+  written with `scan --json PATH`: neither path is recorded anywhere;
+- **backups**: Time Machine, cloud backup and other machines may keep copies of the
+  mail and the index after you delete them here.
+
+**When it refuses**, deleting nothing:
+
+- Qdrant is unreachable;
+- a sync account still feeds the collection (sync would create it again). The message
+  prints the account's profile and spool folder: note them, remove the account from
+  `accounts.yaml`, then pass the profile with `--profile PATH`, or it stays behind. The
+  spool is raw mail, so it is yours to delete;
+- `--yes` and the collection is not in Qdrant: it may be on another server. Pass
+  `--qdrant-url` to say which one to use, or to confirm it is already gone;
+- `--profile` names a file that is missing or belongs to another collection;
+- the name is not a plain folder name, or differs from another collection's only by
+  case or punctuation, so the two could share files;
+- another collection's profile or manifest is missing or unreadable, so there is no
+  way to know which files it uses;
+- an import into the collection's folder is running.
+
+A file another collection's profile, manifest or sync account uses is kept and listed.
+So is a pass cache outside its default place when Qdrant holds a collection with no
+profile or manifest on this machine, since that one may use it. If a run stops half
+way, the error prints the exact command that finishes the rest.
+
+Use the same `RAG_ATTACH_STORE`, `MAILRAG_HOME` and `MAILRAG_PROFILE_DIR` as when the
+collection was built, and `--accounts` if your `accounts.yaml` is elsewhere, or their
+contents are not seen. Stop any `index` or `attachments build` running on the
+collection first: it would create it again.
 
 ## Personas
 
