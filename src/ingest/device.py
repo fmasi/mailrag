@@ -1,5 +1,6 @@
 """Pick a torch device for FlagEmbedding, portable across mac/linux/CI."""
 
+import gc
 import os
 
 
@@ -31,3 +32,22 @@ def pick_device() -> str:
     if _has_mps():
         return "mps"
     return "cpu"
+
+
+def release_accelerator_cache() -> None:
+    """Hand memory freed by a dropped model back to the OS (best effort, never raises).
+
+    Call it after the last reference to the model is gone: torch keeps freed
+    MPS/CUDA blocks in its own cache until it is told to empty it, and the model
+    can sit in a reference cycle until ``gc`` runs. Does nothing on a CPU-only host.
+    """
+    gc.collect()
+    try:
+        import torch
+
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        elif torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # pragma: no cover - torch absent or backend quirk
+        pass

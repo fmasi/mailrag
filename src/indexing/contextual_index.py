@@ -19,7 +19,7 @@ from src.data.noise_filter import NoiseFilter
 from src.indexing.point_ids import assign_deterministic_ids, content_hash
 from src.indexing.policy import describe_mismatch, policy_fingerprint
 from src.ingest import hybrid_qdrant as hq
-from src.ingest.embed_text import embed_max_length, prepend_summary
+from src.ingest.embed_text import embed_batch_size, embed_max_length, prepend_summary
 from src.ingest.numeric import augment_numeric
 from src.ingest.sparse import lexical_weights_to_sparse
 
@@ -83,7 +83,7 @@ def build_contextual_index(
     chunk_overlap: int = 64,
     embed_summary: bool = False,
     embed_max_length_override: Optional[int] = None,
-    embed_batch: int = 32,
+    embed_batch: Optional[int] = None,
     upsert_batch: int = 256,
     recreate: bool = True,
     qdrant_url: str = "http://localhost:6333",
@@ -121,7 +121,9 @@ def build_contextual_index(
         Explicit ``max_length`` ceiling for bge-m3 encoding.  Overrides the
         automatic ``chunk_size + headroom`` calculation when provided.
     embed_batch:
-        Number of texts to encode per embedder call.
+        Number of texts per model forward pass.  Default (``None``) picks it from
+        the encoding ``max_length`` (``embed_batch_size``): long inputs, which
+        ``embed_summary`` creates, take a smaller batch to keep memory down.
     upsert_batch:
         Number of Qdrant points to upsert per batch.
     recreate:
@@ -273,6 +275,8 @@ def build_contextual_index(
         # collection while the run reported only "index deferred".
 
     enc_max_len = embed_max_length(chunk_size, embed_summary, override=embed_max_length_override)
+    if embed_batch is None:
+        embed_batch = embed_batch_size(enc_max_len)
 
     # 7. Embed in upsert_batch-sized batches and upsert
     done = 0

@@ -36,6 +36,21 @@ def embed_max_length(
     return min(base, 8192)
 
 
+def embed_batch_size(max_length: int) -> int:
+    """Texts per bge-m3 forward pass for a given token ceiling.
+
+    32 is right up to 512 tokens. Above that, a batch of 32 costs more memory AND
+    runs slower on Apple Silicon (peak roughly 5.6 -> 3.9 GB at 768 tokens and
+    9.6 -> 4.7 GB at 1280, `docs/CLAIMS.md` P5), so the batch shrinks as the texts
+    grow. The vectors are the same to within fp16 rounding.
+    """
+    if max_length <= 512:
+        return 32
+    if max_length <= 1024:
+        return 16
+    return 8
+
+
 def prepend_summary(text: str, summary: Optional[str]) -> str:
     """Return ``summary + '\\n\\n' + text`` when a non-empty summary is given,
     else *text* unchanged."""

@@ -88,6 +88,35 @@ class TestBuildContextualIndex(unittest.TestCase):
         embedded_text = fake_embedder.encode.call_args[0][0][0]
         self.assertIn("SUM about the plan", embedded_text)
 
+    def test_batch_size_follows_the_encoding_length(self):
+        """Long inputs (which embed_summary creates) take a smaller batch; an
+        explicit embed_batch still wins."""
+        for kwargs, batch, max_length in [
+            ({}, 32, 512),
+            ({"embed_summary": True}, 16, 768),
+            ({"embed_summary": True, "chunk_size": 1024}, 8, 1280),
+            ({"embed_summary": True, "embed_max_length_override": 512}, 32, 512),
+            ({"embed_summary": True, "embed_batch": 4}, 4, 768),
+        ]:
+            with self.subTest(**kwargs):
+                embedder = mock.Mock(dim=1024)
+                embedder.encode.return_value = ([[0.0] * 1024], [{"7": 0.9}])
+                with (
+                    mock.patch("src.indexing.contextual_index.hq.get_client"),
+                    mock.patch("src.indexing.contextual_index.hq.ensure_hybrid_collection"),
+                    mock.patch("src.indexing.contextual_index.hq.upsert"),
+                ):
+                    build_contextual_index(
+                        [_email("a real business email about the plan")],
+                        collection="t",
+                        embedder=embedder,
+                        **kwargs,
+                    )
+                self.assertEqual(
+                    embedder.encode.call_args.kwargs,
+                    {"batch_size": batch, "max_length": max_length},
+                )
+
     def _noise_filter_flagging(self, domain):
         """A hermetic NoiseFilter that flags one sender domain (independent of
         the gitignored project rules), patched in for deterministic tests."""

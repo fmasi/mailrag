@@ -7,7 +7,7 @@ from unittest import mock
 
 import numpy as np
 
-from src.cluster.noise_pockets import ClusterReport
+from src.cluster.noise_pockets import ClusterReport, cluster_threads
 from src.pipeline.explore import aggregate_threads, run
 
 
@@ -114,6 +114,42 @@ class TestExploreRun(unittest.TestCase):
         rtv.assert_not_called()
         embedder.encode.assert_called_once()
         self.assertEqual(report.vector_source, "fresh")
+
+    def test_fresh_scan_releases_the_model_before_clustering(self):
+        """`mailrag run` keeps this process alive for hours after the scan, so the
+        model must be gone, and its cache emptied, before the next stage starts."""
+        import weakref
+
+        class FakeEmbedder:
+            def encode(self, texts, batch_size=32, max_length=512):
+                return np.array([[1.0, 0.0]] * len(texts)), [{} for _ in texts]
+
+        refs, events = [], []
+
+        def make(**kwargs):
+            emb = FakeEmbedder()
+            refs.append(weakref.ref(emb))
+            return emb
+
+        def release():
+            events.append(("release", refs[0]() is None))
+
+        def cluster(*args, **kwargs):
+            events.append(("cluster", None))
+            return cluster_threads(*args, **kwargs)
+
+        with (
+            mock.patch(
+                "src.pipeline.explore.resolve_index_files", return_value=(["/root/a.eml"], [])
+            ),
+            mock.patch("src.pipeline.explore._load_emails", return_value=_emails_three()),
+            mock.patch("src.pipeline.explore.BgeM3Embedder", side_effect=make),
+            mock.patch("src.ingest.device.release_accelerator_cache", side_effect=release),
+            mock.patch("src.pipeline.explore.cluster_threads", side_effect=cluster),
+            tempfile.TemporaryDirectory() as d,
+        ):
+            run(self._profile(), json_path=os.path.join(d, "e.json"), force_fresh=True)
+        self.assertEqual(events, [("release", True), ("cluster", None)])
 
     def test_force_fresh_skips_qdrant_even_if_collection_exists(self):
         prof = self._profile()
