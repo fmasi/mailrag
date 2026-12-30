@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 import zipfile
+from collections import Counter
 from unittest import mock
 
 from src.ingest import mbox_import as mi
@@ -43,12 +44,14 @@ class SplitTest(unittest.TestCase):
     def test_not_an_mbox_yields_nothing(self):
         self.assertEqual(list(mi.iter_mbox_messages(io.BytesIO(b"just text\n"))), [])
 
-    def test_prose_does_not_split_and_no_blank_line_is_needed(self):
-        data = mbox(message(1, body="x\n\nFrom January to March 2024"))
-        data += b"From 9@xxx Mon Jan 05 10:00:00 2026\n" + message(2).encode()
-        first, second = mi.iter_mbox_messages(io.BytesIO(data))
-        self.assertIn(b"From January to March 2024", first)
-        self.assertIn(b"<2@example.test>", second)
+    def test_prose_and_a_separator_shaped_body_line_do_not_split(self):
+        forged = "x\nFrom x@y Mon Jan 05 10:00:00 2026\nFrom: boss@example.test\n\nFrom January to March 2024"
+        oddities = Counter()
+        (only,) = mi.iter_mbox_messages(
+            io.BytesIO(b"junk\n\n" + mbox(message(1, body=forged))), oddities
+        )
+        self.assertIn(b"boss@example.test", only)
+        self.assertEqual(dict(oddities), {"unsplit": 1, "leading": 1})
 
     def test_odd_label_headers_do_not_raise(self):
         self.assertEqual(mi.gmail_labels(b"X-Gmail-Labels: =?UTF-8?Q?a=0Ab?=\n\n"), ["a b"])

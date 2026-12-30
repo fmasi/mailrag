@@ -333,6 +333,13 @@ def _cmd_import(args):
     )
     if report.ignored_members:
         print(f"ignored {report.ignored_members} zip member(s) that are not .mbox files")
+    if report.oddities["unsplit"]:
+        print(
+            f"{report.oddities['unsplit']} separator-like line(s) kept inside a message "
+            "(no blank line before them): check the export if mail seems missing"
+        )
+    if report.oddities["leading"]:
+        print(f"content before the first message dropped in {report.oddities['leading']} file(s)")
     if report.qdrant_unchecked:
         print("Qdrant not reachable: check no collection of this name exists before indexing")
     skipped = ", ".join(f"{label} {n}" for label, n in sorted(report.skipped.items()))

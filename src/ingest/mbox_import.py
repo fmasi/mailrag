@@ -51,7 +51,9 @@ DEFAULT_SKIP_LABELS = ("Spam", "Trash", "Chat")
 
 # ``From <envelope> <weekday> <month> <day> <time> ... <year>``. The full shape is
 # required so that a body line such as "From January to March 2024" does not
-# split a message, which also means no blank line is needed before a separator.
+# split a message. It must also follow a blank line, as the format prescribes: a
+# sender can write such a line into a message, and splitting there would file
+# their text as a separate mail with headers of their choosing.
 _SEPARATOR = re.compile(
     rb"^From \S+ +(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),? +"
     rb"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +\d{1,2} +"
@@ -67,26 +69,39 @@ class ImportReport:
     unparseable: int = 0
     duplicates: int = 0
     ignored_members: int = 0
+    oddities: Counter = field(default_factory=Counter)
     qdrant_unchecked: bool = False
     skipped: Counter = field(default_factory=Counter)
     profile_path: str = ""
 
 
-def iter_mbox_messages(stream: IO[bytes]) -> Iterator[bytes]:
+def iter_mbox_messages(stream: IO[bytes], oddities: Optional[Counter] = None) -> Iterator[bytes]:
     """Yield each message of an mbox byte stream, without its separator line.
 
-    Undoes ``>From `` quoting. Anything before the first separator is ignored.
+    Undoes ``>From `` quoting. *oddities* counts what a damaged or unusual file
+    would otherwise lose without a word: ``unsplit`` (a separator-shaped line with
+    no blank line before it, kept inside the message) and ``leading`` (content
+    before the first separator, dropped).
     """
+    oddities = Counter() if oddities is None else oddities
     lines: list = []
-    started = False
+    started = leading = False
+    after_blank = True  # the very first line may be a separator
     for line in stream:
+        blank = line in (b"\n", b"\r\n")
         if _SEPARATOR.match(line):
-            if started and lines:
-                yield _join(lines)
-            lines, started = [], True
-            continue
+            if after_blank:
+                if started and lines:
+                    yield _join(lines)
+                lines, started, after_blank = [], True, False
+                continue
+            oddities["unsplit"] += 1
+        after_blank = blank
         if started:
             lines.append(line[1:] if _QUOTED_FROM.match(line) else line)
+        elif not blank and not leading:
+            leading = True
+            oddities["leading"] += 1
     if started and lines:
         yield _join(lines)
 
@@ -334,7 +349,7 @@ def _convert(paths: Sequence[str], spool: Spool, skip: set, report: ImportReport
         try:
             with _mbox_streams(path, report) as streams:
                 for _name, stream in streams:
-                    for raw in iter_mbox_messages(stream):
+                    for raw in iter_mbox_messages(stream, report.oddities):
                         messages += 1
                         _take(raw, spool, skip, seen, report)
         except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as exc:
