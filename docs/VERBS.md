@@ -72,6 +72,14 @@ Any MCP client on the machine can search a collection once it is indexed, and
 backups (Time Machine, cloud backup) may keep copies after you delete it.
 
 
+### Stopping `judge` and `summarize`
+
+Press Ctrl-C at any time. No new email goes to the model, every finished verdict
+and summary is saved, and running the same command again skips them. With
+`--workers` above 1 it first waits for the calls already in flight, so their
+results are kept; press Ctrl-C again to quit without them. `calibrate` stops at
+once and keeps nothing, since its sample is never cached.
+
 ### `index` is incremental
 
 Re-running `index` over a corpus that has grown does **not** duplicate what is

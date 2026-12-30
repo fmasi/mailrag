@@ -114,8 +114,10 @@ inside one call is near zero while a second call per email doubles the bill.
 Results are cached (`src/llm/cache.py`) keyed on a content hash that
 deliberately excludes the `Message-ID`, so a re-export of the same mail is a
 cache hit, and the sweep is resumable — endpoint failures never consume a
-message's retry budget. Confident noise can then be blacklisted before
-indexing (`mailrag prune`, `src/data/blacklist.py`).
+message's retry budget. Ctrl-C (`src/llm/pool.py`) drops the queue, waits for the
+calls already in flight and saves them; a second Ctrl-C does not wait. Confident
+noise can then be blacklisted before indexing (`mailrag prune`,
+`src/data/blacklist.py`).
 
 Between the passes, bodies get a final scrub (`src/data/body_cleanup.py`):
 leaked base64/data-URI blobs, URL tracking parameters (`utm_*`, `fbclid`, …)

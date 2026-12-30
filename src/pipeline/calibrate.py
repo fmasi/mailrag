@@ -14,6 +14,7 @@ from src.ingest.local_source import resolve_index_files
 from src.llm import calibration, rubrics, summary
 from src.llm import client as llm_client
 from src.llm.pass2 import sample_files
+from src.llm.pool import SweepPool
 
 
 def _make_load_email(body_chars: int) -> Callable[[str], Dict[str, Any]]:
@@ -47,11 +48,13 @@ def judge_sample(
     """Judge each path into a flat record; errored paths are skipped.
 
     ``judge(email_dict) -> {is_noise, confidence, summary, reason}``. Parallelized
-    with a thread pool when *workers* > 1 (network-bound LLM calls).
+    with a thread pool when *workers* > 1 (network-bound LLM calls). Ctrl-C stops
+    it at once: no queued email is judged, and the calls in flight are abandoned.
     """
 
-    def _one(path: str) -> Dict[str, Any]:
+    def _one(path: str, before_judge: Callable[[], None] = lambda: None) -> Dict[str, Any]:
         e = load_email(path)
+        before_judge()
         j = judge(e)
         return {
             "sender": e.get("sender", ""),
@@ -80,16 +83,26 @@ def judge_sample(
             bar.update(1)
 
     if workers and workers > 1:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_one, p) for p in paths]
-            for f in as_completed(futs):
-                try:
-                    records.append(f.result())
-                except Exception:  # skip unparseable/erroring emails in the sample
-                    skipped += 1
+        def _work(path: str) -> Dict[str, Any]:
+            return _one(path, before_judge=pool.check)
+
+        pool = SweepPool(_work, paths, workers)
+        try:
+            pool.start()
+            for landed in pool.results():
+                if landed.error is None:
+                    records.append(landed.value)
+                elif isinstance(landed.error, Exception):
+                    skipped += 1  # unparseable/erroring emails in the sample
+                else:
+                    raise landed.error
+                pool.settle()
                 _tick()
+        finally:
+            # Ctrl-C: drop the queue and the calls in flight. Nothing to save, a
+            # calibration is a throwaway look (see the module docstring).
+            pool.stop()
     else:
         for p in paths:
             try:
