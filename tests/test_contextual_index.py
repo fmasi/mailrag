@@ -88,6 +88,35 @@ class TestBuildContextualIndex(unittest.TestCase):
         embedded_text = fake_embedder.encode.call_args[0][0][0]
         self.assertIn("SUM about the plan", embedded_text)
 
+    def test_batch_size_follows_the_encoding_length(self):
+        """Long inputs (which embed_summary creates) take a smaller batch; an
+        explicit embed_batch still wins."""
+        for kwargs, batch, max_length in [
+            ({}, 32, 512),
+            ({"embed_summary": True}, 16, 768),
+            ({"embed_summary": True, "chunk_size": 1024}, 8, 1280),
+            ({"embed_summary": True, "embed_max_length_override": 512}, 32, 512),
+            ({"embed_summary": True, "embed_batch": 4}, 4, 768),
+        ]:
+            with self.subTest(**kwargs):
+                embedder = mock.Mock(dim=1024)
+                embedder.encode.return_value = ([[0.0] * 1024], [{"7": 0.9}])
+                with (
+                    mock.patch("src.indexing.contextual_index.hq.get_client"),
+                    mock.patch("src.indexing.contextual_index.hq.ensure_hybrid_collection"),
+                    mock.patch("src.indexing.contextual_index.hq.upsert"),
+                ):
+                    build_contextual_index(
+                        [_email("a real business email about the plan")],
+                        collection="t",
+                        embedder=embedder,
+                        **kwargs,
+                    )
+                self.assertEqual(
+                    embedder.encode.call_args.kwargs,
+                    {"batch_size": batch, "max_length": max_length},
+                )
+
     def _noise_filter_flagging(self, domain):
         """A hermetic NoiseFilter that flags one sender domain (independent of
         the gitignored project rules), patched in for deterministic tests."""
@@ -252,6 +281,48 @@ class TestIncrementalAppend(unittest.TestCase):
                 **kwargs,
             )
         return upserted, res, ensure, ensure_idx, delete
+
+    def test_a_model_that_cannot_load_leaves_the_collection_alone(self):
+        """`mailrag index` passes a lazy embedder. If its weights turn out to be
+        missing, that must surface before recreate drops the collection and before
+        an append deletes the points it was going to replace."""
+        from src.ingest.embedder import BgeM3Embedder
+
+        flag = mock.Mock()
+        flag.BGEM3FlagModel.side_effect = OSError("weights missing")
+        for recreate in (True, False):
+            with (
+                self.subTest(recreate=recreate),
+                mock.patch.dict(sys.modules, {"FlagEmbedding": flag}),
+                mock.patch("src.indexing.contextual_index.hq") as hq,
+            ):
+                hq.has_legacy_points.return_value = False
+                hq.collection_policy.return_value = None
+                with self.assertRaisesRegex(OSError, "weights missing"):
+                    build_contextual_index(
+                        [_email("a real business email about the plan")],
+                        collection="t",
+                        embedder=BgeM3Embedder(device="mps", lazy=True),
+                        apply_noise_filter=False,
+                        recreate=recreate,
+                    )
+                hq.ensure_hybrid_collection.assert_not_called()
+                hq.delete_by_message_keys.assert_not_called()
+
+    def test_an_embedder_without_load_still_indexes(self):
+        class Minimal:
+            def encode(self, texts, batch_size=32, max_length=512):
+                return [[0.1] * 1024 for _ in texts], [{"7": 0.9} for _ in texts]
+
+        with mock.patch("src.indexing.contextual_index.hq") as hq:
+            hq.has_legacy_points.return_value = False
+            res = build_contextual_index(
+                [_email("a real business email about the plan")],
+                collection="t",
+                embedder=Minimal(),
+                apply_noise_filter=False,
+            )
+        self.assertEqual(res.chunks, 1)
 
     def test_same_email_yields_the_same_point_ids_across_runs(self):
         body = "the quarterly plan and the budget for the coming year"

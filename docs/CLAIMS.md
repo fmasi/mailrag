@@ -92,6 +92,7 @@ is unblocked — it just needs the build step first.
 | P2 | `just bench` spends **zero LLM calls** | README, `BENCHMARK.md` | code inspection: `embed_summary=False`, `apply_noise_filter=False`, no profile, retrieval-only scoring | **Public** ✅ | 2026-08-12 |
 | P3 | a local answer model needs about **9 GB** of RAM/VRAM (e4b at 8-bit measured 9.0 GB loaded) | README | LM Studio's loaded-model stats, `EXPERIMENTS.md` §9 model table (speed via `scripts/eval/bench_models.py`) | Private | 2026-05-29 |
 | P4 | the test suite has about **1,970** test functions | landing page | `git grep -c "def test_" main -- tests` (1,971) | **Public** ✅ | 2026-11-03 |
+| P5 | embedding long texts takes less memory in smaller batches on Apple Silicon. At 1,280 tokens, peak **8.9 to 9.6 GB** at batch 32 (two runs) vs **4.7 GB** at batch 8 (24 vs 40 texts/s in the run whose log was kept). At 768 tokens, **5.6 GB** at batch 32 vs **3.9 GB** at 16, one run each and no saved log; the speed difference there is within run-to-run noise | [#270](https://github.com/fmasi/mailrag/pull/270) | `scripts/eval/bench_embed_batch.py` over synthetic mail from `gen_synthetic_mail.py`: bge-m3 fp16 on MPS, windows of 256 texts, macOS `phys_footprint`, 48 GB Mac also doing other work | Author-reported ⚠️ small n | 2026-12-30 |
 
 ## Attachment-noise claims (2026-08-19)
 

@@ -18,13 +18,14 @@ model lives in a child process that is ended instead, which returns everything.
 
 from __future__ import annotations
 
-import gc
 import logging
 import os
 import threading
 import time
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from src.ingest.device import release_accelerator_cache
 
 log = logging.getLogger(__name__)
 
@@ -43,19 +44,6 @@ def resolve_idle_seconds(raw: Optional[str] = None) -> float:
     except ValueError:
         return DEFAULT_IDLE_SECONDS
     return value if value >= 0 else DEFAULT_IDLE_SECONDS
-
-
-def _release_accelerator_cache() -> None:
-    """Hand freed accelerator memory back to the OS (best effort, never raises)."""
-    try:
-        import torch
-
-        if torch.backends.mps.is_available():
-            torch.mps.empty_cache()
-        elif torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:  # pragma: no cover - torch absent or backend quirk
-        pass
 
 
 class SharedEmbedder:
@@ -149,8 +137,7 @@ class SharedEmbedder:
             model.close()  # a worker process: ending it returns all of its memory
         else:
             del model
-            gc.collect()
-            _release_accelerator_cache()  # imports torch, so never for a worker
+            release_accelerator_cache()  # imports torch, so never for a worker
         log.info("embedder released")
 
     def _ensure_watcher(self) -> None:

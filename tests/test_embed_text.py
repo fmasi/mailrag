@@ -3,7 +3,7 @@
 
 import unittest
 
-from src.ingest.embed_text import embed_max_length, prepend_summary
+from src.ingest.embed_text import embed_batch_size, embed_max_length, prepend_summary
 
 
 class TestPrependSummary(unittest.TestCase):
@@ -22,6 +22,22 @@ class TestPrependSummary(unittest.TestCase):
 
     def test_strips_summary_whitespace(self):
         self.assertEqual(prepend_summary("body", "  sum  "), "sum\n\nbody")
+
+
+class TestEmbedBatchSize(unittest.TestCase):
+    def test_batch_shrinks_as_the_token_ceiling_grows(self):
+        for max_length, expected in [
+            (1, 32),
+            (512, 32),
+            (513, 16),
+            (768, 16),
+            (1024, 16),
+            (1025, 8),
+            (1280, 8),
+            (8192, 8),
+        ]:
+            with self.subTest(max_length=max_length):
+                self.assertEqual(embed_batch_size(max_length), expected)
 
 
 class TestEmbedMaxLength(unittest.TestCase):

@@ -58,7 +58,9 @@ def _cmd_index(args):
     prof = CorpusProfile.load(args.profile)
     res = build_stage.run(
         prof,
-        embedder=BgeM3Embedder(device="mps", use_fp16=True),
+        # lazy: build reads the mail and extracts the attachments first, a long
+        # stretch with no use for ~2 GB of loaded weights.
+        embedder=BgeM3Embedder(device="mps", use_fp16=True, lazy=True),
         recreate=args.recreate,
         limit=args.limit,
         embed_summary=args.embed_summary,

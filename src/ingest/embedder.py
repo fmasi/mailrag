@@ -9,7 +9,8 @@ that callers (collection sizing, hybrid-vs-dense selection) can read without loa
 the model.
 """
 
-from typing import Dict, List, Literal, Protocol, Tuple, runtime_checkable
+from functools import cached_property
+from typing import Any, Dict, List, Literal, Protocol, Tuple, runtime_checkable
 
 import numpy as np
 
@@ -45,17 +46,38 @@ class BgeM3Embedder:
     produces_sparse: bool = True
 
     def __init__(
-        self, model_name: str = "BAAI/bge-m3", device: str | None = None, use_fp16: bool = True
+        self,
+        model_name: str = "BAAI/bge-m3",
+        device: str | None = None,
+        use_fp16: bool = True,
+        lazy: bool = False,
     ):
+        """``lazy=True`` defers loading the weights (~2 GB) to ``load`` or the first
+        ``encode``, for callers that do long work before they need the model.
+        """
+        self.name = model_name
+        self._device = device
+        self._use_fp16 = use_fp16
+        if not lazy:
+            self.load()
+
+    def load(self) -> None:
+        """Load the weights now, if they are not loaded yet.
+
+        Call it before a step that cannot be undone, so that missing or broken
+        weights fail first.
+        """
+        _ = self.model
+
+    @cached_property
+    def model(self) -> Any:
+        """The FlagEmbedding model, loaded on first access."""
         from FlagEmbedding import BGEM3FlagModel
 
         from src.ingest.device import pick_device
 
-        if device is None:
-            device = pick_device()
-
-        self.name = model_name
-        self.model = BGEM3FlagModel(model_name, use_fp16=use_fp16, devices=device)
+        device = self._device if self._device is not None else pick_device()
+        return BGEM3FlagModel(self.name, use_fp16=self._use_fp16, devices=device)
 
     def encode(
         self, texts: List[str], batch_size: int = 32, max_length: int = 512

@@ -36,6 +36,20 @@ def embed_max_length(
     return min(base, 8192)
 
 
+def embed_batch_size(max_length: int) -> int:
+    """Texts per bge-m3 forward pass for a given token ceiling.
+
+    32 is right up to 512 tokens. Above that its memory peak grows quickly with
+    the length (on Apple Silicon, small samples: `docs/CLAIMS.md` P5), so the batch
+    shrinks as the texts get longer.
+    """
+    if max_length <= 512:
+        return 32
+    if max_length <= 1024:
+        return 16
+    return 8
+
+
 def prepend_summary(text: str, summary: Optional[str]) -> str:
     """Return ``summary + '\\n\\n' + text`` when a non-empty summary is given,
     else *text* unchanged."""
