@@ -92,14 +92,51 @@ def _load_emails(paths):
     return MailArchiveXLoader(eml_files=paths).load()
 
 
+# Model batches per ``encode`` call when a scan is streamed. Each call repeats one
+# batch (FlagEmbedding probes for a batch size that fits), so 32 costs about 3%.
+_BATCHES_PER_WINDOW = 32
+
+
+def _embed_bodies(embedder, bodies: List[str], batch_size: int) -> np.ndarray:
+    """Dense vector per body, equal to one ``encode`` call over all of them.
+
+    One call holds the tokens and the sparse weights of the whole mailbox, which a
+    scan never uses. So encode a window at a time and keep only the dense vectors.
+
+    A vector depends (in the last fp16 bits) on the padding of the batch it was
+    computed in, and ``encode`` batches texts longest first. The windows therefore
+    follow that same order over the whole mailbox, so that every batch holds the
+    texts it would have held in the single call.
+    """
+    window = batch_size * _BATCHES_PER_WINDOW
+    if len(bodies) <= window:
+        dense, _ = embedder.encode(bodies, batch_size=batch_size)
+        return np.asarray(dense)
+
+    neg_lengths = -embedder.token_lengths(bodies)
+    order = np.argsort(neg_lengths)
+    out = None
+    for start in range(0, len(bodies), window):
+        rows = order[start : start + window]
+        # ``encode`` sorts the window again, and argsort shuffles texts of equal
+        # length. Place each text where that shuffle puts it back in ``order``.
+        placed = np.empty_like(rows)
+        placed[np.argsort(neg_lengths[rows])] = rows
+        dense, _ = embedder.encode([bodies[i] for i in placed], batch_size=batch_size)
+        dense = np.asarray(dense)
+        if out is None:
+            out = np.empty((len(bodies), dense.shape[1]), dtype=dense.dtype)
+        out[placed] = dense
+    return out
+
+
 def _fresh_thread_vectors(emails, tid_to_idx, *, batch_size=32) -> Dict[str, np.ndarray]:
     """Embed each email body once, then mean-pool per thread."""
     embedder = BgeM3Embedder(device="mps", use_fp16=True)
-    dense, _ = embedder.encode(
-        [getattr(e, "body", "") or "" for e in emails], batch_size=batch_size
-    )
-    dense = np.asarray(dense, dtype=float)
-    return {tid: dense[idxs].mean(axis=0) for tid, idxs in tid_to_idx.items()}
+    bodies = [getattr(e, "body", "") or "" for e in emails]
+    dense = _embed_bodies(embedder, bodies, batch_size)
+    # Widen to float64 per thread, not for the whole mailbox at once.
+    return {tid: dense[idxs].astype(float).mean(axis=0) for tid, idxs in tid_to_idx.items()}
 
 
 def run(
@@ -144,6 +181,7 @@ def run(
         raise ValueError("no thread vectors resolved")
     metas_v = [m for m, _ in aligned]
     matrix = np.array([v for _, v in aligned], dtype=float)
+    del emails, tvecs, aligned  # the bodies and a second copy of the vectors
 
     report = cluster_threads(matrix, metas_v, k=clusters, seed=seed)
     report.vector_source = vector_source
