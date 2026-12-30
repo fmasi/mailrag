@@ -48,10 +48,15 @@ class TestCliDispatch(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             fp = self._profile_file(d)
-            with mock.patch("src.cli.build_stage") as bs, mock.patch("src.cli.BgeM3Embedder"):
+            with (
+                mock.patch("src.cli.build_stage") as bs,
+                mock.patch("src.cli.BgeM3Embedder") as emb,
+            ):
                 bs.run.return_value = mock.Mock(chunks=10, collection="c")
                 rc = cli.main(["build", "--profile", fp, "--limit", "1"])
         self.assertEqual(rc, 0)
+        # The weights must not load before the mail and attachments are read.
+        self.assertIs(emb.call_args.kwargs["lazy"], True)
         self.assertTrue(bs.run.called)
         self.assertIs(bs.run.call_args.kwargs["embed_summary"], False)
 

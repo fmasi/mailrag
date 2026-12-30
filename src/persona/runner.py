@@ -107,7 +107,7 @@ def build_handlers(
     def _index(prof, embed="summary", **_):
         from src.ingest.embedder import BgeM3Embedder
 
-        emb = embedder or BgeM3Embedder(device="mps", use_fp16=True)
+        emb = embedder or BgeM3Embedder(device="mps", use_fp16=True, lazy=True)
         return build_stage.run(prof, embedder=emb, embed_summary=(embed == "summary"), limit=limit)
 
     def _attach(prof, **_):

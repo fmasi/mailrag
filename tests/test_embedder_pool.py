@@ -55,7 +55,7 @@ class TestSharedEmbedder(unittest.TestCase):
         emb, loader, clock = _make(idle=60)
         emb.encode(["a"])
         clock.t = 61
-        with mock.patch.object(embedder_pool, "_release_accelerator_cache") as freed:
+        with mock.patch.object(embedder_pool, "release_accelerator_cache") as freed:
             self.assertTrue(emb.release_if_idle())
         freed.assert_called_once()
         self.assertFalse(emb.loaded)

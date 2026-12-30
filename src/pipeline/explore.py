@@ -136,6 +136,12 @@ def run(
             vector_source = "qdrant"
     if vector_source == "fresh":
         tvecs = _fresh_thread_vectors(emails, tid_to_idx)
+        # The model went out of scope with that call, but its memory stays cached
+        # in this process, which `mailrag run` keeps for the hours of LLM steps
+        # that follow. Give it back now.
+        from src.ingest.device import release_accelerator_cache  # noqa: PLC0415
+
+        release_accelerator_cache()
 
     # Align metas to the threads that actually have a vector (a built collection
     # may have dropped some at index time; fresh embed covers all).

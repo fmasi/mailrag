@@ -139,6 +139,29 @@ class TestBuildHandlers(unittest.TestCase):
             handlers["summarize"](mock.Mock())
         self.assertEqual(run.call_args.kwargs["model"], "qwen3-8b")
 
+    def test_index_step_does_not_load_the_model_up_front(self):
+        from src.persona.runner import build_handlers
+
+        with (
+            mock.patch("src.ingest.embedder.BgeM3Embedder") as emb,
+            mock.patch("src.pipeline.build.run") as run,
+        ):
+            build_handlers(profile_path="p.json")["index"](mock.Mock())
+        self.assertIs(emb.call_args.kwargs["lazy"], True)
+        self.assertIs(run.call_args.kwargs["embedder"], emb.return_value)
+
+    def test_index_step_uses_a_supplied_embedder(self):
+        from src.persona.runner import build_handlers
+
+        mine = mock.Mock()
+        with (
+            mock.patch("src.ingest.embedder.BgeM3Embedder") as emb,
+            mock.patch("src.pipeline.build.run") as run,
+        ):
+            build_handlers(profile_path="p.json", embedder=mine)["index"](mock.Mock())
+        emb.assert_not_called()
+        self.assertIs(run.call_args.kwargs["embedder"], mine)
+
     def test_exposes_implemented_verbs_only(self):
         from src.persona.runner import build_handlers
 

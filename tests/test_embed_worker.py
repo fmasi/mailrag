@@ -129,7 +129,7 @@ class TestPoolWithAWorker(unittest.TestCase):
         w = _worker()
         pool = SharedEmbedder(loader=lambda: w, idle_seconds=60, start_watcher=False)
         pool.encode(["a"])
-        with mock.patch.object(embedder_pool, "_release_accelerator_cache") as accel:
+        with mock.patch.object(embedder_pool, "release_accelerator_cache") as accel:
             pool.release()
         accel.assert_not_called()
         self.assertFalse(w.alive)
