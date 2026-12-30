@@ -177,12 +177,22 @@ def process_file(
         return outcome
 
 
-def _save_in_flight(pool: SweepPool, save: Callable) -> None:
-    """After an interrupt: save the calls already in flight, starting no new one.
+def _best_effort(action: Callable, *args, **kwargs) -> None:
+    """Run a status print or bar update that must not cost a result: after Ctrl-C on
+    ``mailrag ... | tee`` the pipe is already gone and any write to it raises."""
+    try:
+        action(*args, **kwargs)
+    except (OSError, ValueError):  # broken pipe, or a stream already closed
+        pass
 
-    They are paid for (or minutes of local GPU), so the first Ctrl-C waits for
-    them; the client's own timeout bounds that wait. A second Ctrl-C stops
-    waiting and saves only what has already come back.
+
+def _save_in_flight(pool: SweepPool, save: Callable, bar, cause: BaseException) -> None:
+    """The sweep is ending on *cause*: save the calls in flight, starting no new one.
+
+    They are paid for (or minutes of local GPU), so they are waited for; the
+    client's own timeout bounds that wait. A Ctrl-C during it stops waiting and
+    saves only what has already come back. That Ctrl-C is raised from here when
+    *cause* is something else, so a caller handling *cause* cannot swallow it.
     """
 
     def _drain(wait: bool) -> None:
@@ -191,19 +201,33 @@ def _save_in_flight(pool: SweepPool, save: Callable) -> None:
                 try:
                     save(landed)
                 except Exception as exc:  # one bad record must not lose the others
-                    print(f"  pass2 could not save a result: {type(exc).__name__}")
+                    _best_effort(print, f"  pass2 could not save a result: {type(exc).__name__}")
             pool.settle()
 
+    pressed = isinstance(cause, KeyboardInterrupt)
+    why = "interrupted" if pressed else f"stopped by an error ({type(cause).__name__})"
+    again = "Ctrl-C again" if pressed else "Ctrl-C"
+    late: Optional[KeyboardInterrupt] = None
     try:
-        print(
-            "\n  pass2: interrupted; no new model calls. Saving the calls in flight "
-            "(Ctrl-C again to quit without waiting for them)",
+        pool.stop()
+        if bar is not None:
+            _best_effort(bar.close)
+        _best_effort(
+            print,
+            f"\n  pass2: {why}; no new model calls. Saving the calls in flight "
+            f"({again} to quit without waiting for them)",
             flush=True,
         )
         _drain(wait=True)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
+        late = exc
+        pool.stop()
         _drain(wait=False)
-    print("  pass2: finished results are saved; run the same command to carry on", flush=True)
+    _best_effort(
+        print, "  pass2: finished results are saved; run the same command to carry on", flush=True
+    )
+    if late is not None and not pressed:
+        raise late
 
 
 def run_pass(
@@ -338,6 +362,8 @@ def run_pass(
             )
 
         pool = SweepPool(_work, todo, workers)
+        queued = len(todo)
+        del todo  # the pool has its own queue, which shrinks as it goes
         streak, stopped, attempted = 0, False, 0
         limit_streak = max(
             _MAX_CONSECUTIVE_UNAVAILABLE, workers + 1
@@ -364,14 +390,11 @@ def run_pass(
                     stopped = True
                     pool.stop()  # queued work never starts; running calls finish
                 _tick()
-        except BaseException:  # Ctrl-C, or a caller's on_outcome that raised
-            pool.stop()
-            if bar is not None:
-                bar.close()
-            _save_in_flight(pool, _save)
+        except BaseException as exc:  # Ctrl-C, or a caller's on_outcome that raised
+            _save_in_flight(pool, _save, bar, exc)
             raise
         if stopped:
-            counts["unattempted"] = len(todo) - attempted
+            counts["unattempted"] = queued - attempted
             print(
                 "  pass2: endpoint unavailable; stopped the sweep, "
                 f"{counts['unattempted']} file(s) not attempted and left pending"

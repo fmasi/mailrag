@@ -34,6 +34,9 @@ class Landed(NamedTuple):
     error: Optional[BaseException] = None
 
 
+_SETTLED = Landed(None)  # takes the place of a result the caller is done with
+
+
 class SweepPool:
     """Run ``work(item)`` over *items* on *workers* daemon threads.
 
@@ -101,4 +104,4 @@ class SweepPool:
     def settle(self) -> None:
         """The result last yielded by :meth:`results` has been dealt with."""
         self._settled += 1  # first, so an interrupt here never re-yields a blank
-        self._landed[self._settled - 1] = Landed(None)  # a long sweep: free it
+        self._landed[self._settled - 1] = _SETTLED  # a long sweep: free it

@@ -1,5 +1,8 @@
 """Ctrl-C during an LLM sweep: no new model calls, finished results kept, rerun resumes."""
 
+import contextlib
+import io
+import itertools
 import os
 import signal
 import subprocess
@@ -16,6 +19,7 @@ from src.llm.cache import Pass2Cache
 from src.llm.pool import SweepPool
 from src.pipeline import calibrate
 
+WAIT_S = 10  # only a failing test waits this long
 RECORD = {"is_noise": False, "confidence": 1.0, "summary": "s", "reason": "r"}
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -47,6 +51,18 @@ class _SweepTest(unittest.TestCase):
             self.paths.append(path)
         self.calls = 0
         self.lock = threading.Lock()
+        # Set once a sweep has reacted to the stop: what "after Ctrl-C" waits for,
+        # so no test depends on how fast the signal is handled.
+        self.stopped = threading.Event()
+        real_stop = SweepPool.stop
+
+        def stop(pool):
+            real_stop(pool)
+            self.stopped.set()
+
+        patcher = mock.patch.object(SweepPool, "stop", stop)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _count(self):
         with self.lock:
@@ -56,19 +72,16 @@ class _SweepTest(unittest.TestCase):
     def _saved(self):
         return sum(self.cache.judges().values())
 
-    def _interrupting_model(self, at, in_flight_s=0.5):
+    def _interrupting_model(self, at):
         """For 3 workers: call *at* presses Ctrl-C while the two calls before it are
-        still open; all three finish afterwards. Earlier calls return at once."""
-        pressed = threading.Event()
+        still open; all three finish after the stop. Earlier calls return at once."""
 
         def summarize(email):
             n = self._count()
             if n == at:
                 _ctrl_c()
-                pressed.set()
             if at - 3 < n <= at:
-                pressed.wait(10)
-                time.sleep(in_flight_s)
+                self.stopped.wait(WAIT_S)
             return RECORD
 
         return summarize
@@ -99,21 +112,19 @@ class TestWorkersInterrupt(_SweepTest):
         self.assertEqual(calls, self.N - 6)
 
     def test_interrupt_while_loading_starts_no_model_call(self):
-        pressed, loads = threading.Event(), []
+        loads = itertools.count(1)
 
         def load(path):
-            loads.append(path)
-            if len(loads) == 4:
+            with self.lock:
+                n = next(loads)
+            if n == 4:
                 _ctrl_c()
-                pressed.set()
-            if len(loads) > 2:  # mails 3 and 4 are both loading when it lands
-                pressed.wait(10)
-                time.sleep(0.5)
+            if n > 2:  # mails 3 and 4 are both loading when it lands
+                self.stopped.wait(WAIT_S)
             return _load(path)
 
         def summarize(email):
             self._count()
-            time.sleep(0.1)
             return RECORD
 
         with self.assertRaises(KeyboardInterrupt):
@@ -144,29 +155,94 @@ class TestWorkersInterrupt(_SweepTest):
                 raise ValueError("bad record")
             real_put(sha, *args, **kwargs)
 
+        all_open = threading.Barrier(4)  # else a stop could leave some unstarted
+
         def summarize(email):
-            time.sleep(0.05)
+            all_open.wait(WAIT_S)
             return RECORD
 
         with mock.patch.object(self.cache, "put", put), self.assertRaises(KeyboardInterrupt):
             pass2.run_pass(self.paths[:4], self.cache, _load, summarize, "m", workers=4)
         self.assertEqual(self._saved(), 3)
 
-    def test_a_raising_callback_stops_the_queue_too(self):
+    def _raising_callback_sweep(self, on_drain=None):
+        """Two workers. The first outcome makes on_outcome raise; the call that is
+        open at that moment finishes after the stop. Returns what was printed."""
+
         def summarize(email):
-            self._count()
-            time.sleep(0.05)
+            if self._count() > 1:
+                self.stopped.wait(WAIT_S)
+                if on_drain is not None:
+                    on_drain()
             return RECORD
 
         def on_outcome(path, outcome):
             raise RuntimeError("state db gone")
 
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                pass2.run_pass(
+                    self.paths, self.cache, _load, summarize, "m", workers=2, on_outcome=on_outcome
+                )
+        finally:
+            self.printed = out.getvalue()
+
+    def test_a_raising_callback_stops_the_queue_and_is_not_called_an_interrupt(self):
         with self.assertRaisesRegex(RuntimeError, "state db gone"):
-            pass2.run_pass(
-                self.paths, self.cache, _load, summarize, "m", workers=2, on_outcome=on_outcome
-            )
-        self.assertLess(self.calls, self.N)
+            self._raising_callback_sweep()
+        self.assertLessEqual(self.calls, 3)
         self.assertEqual(self._saved(), self.calls)
+        self.assertIn("stopped by an error (RuntimeError)", self.printed)
+        self.assertNotIn("interrupted", self.printed)
+        self.assertNotIn("state db gone", self.printed)
+
+    def test_ctrl_c_while_saving_after_an_error_is_not_swallowed(self):
+        """A caller that handles the error (sync defers the stage) must still stop."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        pressed = []
+
+        def press_once():
+            with self.lock:
+                first = not pressed
+                pressed.append(1)
+            if first:
+                _ctrl_c()
+            release.wait(WAIT_S)  # still open: only the Ctrl-C can end the wait
+
+        start = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            self._raising_callback_sweep(on_drain=press_once)
+        self.assertLess(time.monotonic() - start, WAIT_S)
+        self.assertEqual(self._saved(), 1)
+
+    def test_a_broken_pipe_does_not_cost_the_calls_in_flight(self):
+        """`mailrag summarize | tee log`: Ctrl-C kills tee first, then every print
+        and the progress bar raise."""
+
+        class Broken(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(32, "Broken pipe")
+
+        bar = mock.Mock()
+        bar.close.side_effect = BrokenPipeError(32, "Broken pipe")
+        with (
+            mock.patch("tqdm.tqdm", return_value=bar),
+            contextlib.redirect_stdout(Broken()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            pass2.run_pass(
+                self.paths,
+                self.cache,
+                _load,
+                self._interrupting_model(at=6),
+                "m",
+                workers=3,
+                progress=True,
+            )
+        bar.close.assert_called_once()
+        self.assertEqual((self.calls, self._saved()), (6, 6))
 
     def test_second_ctrl_c_exits_without_waiting_for_a_stuck_call(self):
         """In a real process: its exit must not join the stuck worker threads."""
@@ -174,13 +250,19 @@ class TestWorkersInterrupt(_SweepTest):
             import os, signal, sys, threading, time
             from src.llm import pass2
             from src.llm.cache import Pass2Cache
+            from src.llm.pool import SweepPool
             signal.signal(signal.SIGINT, signal.default_int_handler)
             db, paths = sys.argv[1], sys.argv[2:]
-            lock, n = threading.Lock(), [0]
+            lock, n, saving = threading.Lock(), [0], threading.Event()
+            real = SweepPool.results
+            def results(pool, wait=True):
+                if pool._stop.is_set():
+                    saving.set()  # the first Ctrl-C is handled; it now waits
+                return real(pool, wait)
+            SweepPool.results = results
             def press():
-                time.sleep(0.5)
                 os.kill(os.getpid(), signal.SIGINT)
-                time.sleep(0.5)
+                saving.wait()
                 os.kill(os.getpid(), signal.SIGINT)
             def summarize(email):
                 with lock:
