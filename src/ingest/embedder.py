@@ -93,6 +93,16 @@ class BgeM3Embedder:
         )
         return out["dense_vecs"], out["lexical_weights"]
 
+    def token_lengths(self, texts: List[str], max_length: int = 512) -> np.ndarray:
+        """Token count of each text as ``encode`` would see it (after truncation)."""
+        lengths: List[int] = []
+        for start in range(0, len(texts), 256):
+            ids = self.model.tokenizer(
+                texts[start : start + 256], truncation=True, max_length=max_length
+            )["input_ids"]
+            lengths.extend(len(x) for x in ids)
+        return np.asarray(lengths, dtype=int)
+
 
 class NimEmbedder:
     """Dense-only embedder backed by an NVIDIA embedding NIM via the official
