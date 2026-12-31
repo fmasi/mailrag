@@ -363,8 +363,9 @@ Bare numbers carry almost no semantic signal, and one figure has many surface fo
 (`$210,000,000`, `210,000,000`, `210M`, `210 million`). At both index and query time
 we append a **canonical integer token** (`210000000`) via `augment_numeric`
 (`src/ingest/numeric.py`) so the sparse/dense legs share a matchable token while the
-original surface form is preserved. This improves *exact-figure* recall only. Fuzzy
-numeric ranges are not handled. For an exact string, the `grep_email` MCP tool
+original surface form is preserved. Dates and times are skipped, so the `15T` of
+`2026-12-15T09:30` is not read as 15 trillion. This improves *exact-figure* recall only.
+Fuzzy numeric ranges are not handled. For an exact string, the `grep_email` MCP tool
 scans the raw corpus (see [`MCP_SERVER.md`](MCP_SERVER.md)).
 
 ---
@@ -421,8 +422,8 @@ guard, an append after a cleanup change would quietly put two incomparable
 vector populations in one collection, and retrieval would keep "working" while
 ranking them against each other.
 
-If you change body cleanup, bump `PREPROCESS_VERSION`; if you change the chunk
-layout or id derivation, bump `CHUNK_POLICY_VERSION`. Both are deliberately
+If you change body cleanup or `augment_numeric`, bump `PREPROCESS_VERSION`; if you
+change the chunk layout or id derivation, bump `CHUNK_POLICY_VERSION`. Both are deliberately
 manual — whether a change alters the resulting vectors is a judgement the code
 cannot make for itself.
 

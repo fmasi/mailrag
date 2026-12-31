@@ -76,6 +76,16 @@ wording deserves to find out what replaced it. Tracked in #128.
 (`trec-bge` / `trec-e5` are no longer in Qdrant). The key is now available, so it
 is unblocked — it just needs the build step first.
 
+⚠️ **R2b and R2c were measured with a numeric-token bug.** Until preprocessing version 5
+(2026-12-31), `augment_numeric` read the `T` of an ISO timestamp as "trillion", so every
+chunk of a dated email was embedded with its day of the month times 10¹² appended. All
+1,200 demo emails are dated, so both arms of R2b and the collection behind R2c carried it;
+none of the 172 demo questions did. R1 and R2 index their emails without a date, so only a
+date or time written inside a body could trigger it there, and none of their questions
+did. R3 to R13 come from collections built before the augmentation existed (2026-07-13);
+the 2026-08-13 re-run of R4 and R6a had it on the query side only.
+Not re-measured yet: the next `just demo` and `just bench` run should refresh these rows.
+
 ## Cleanup claims
 
 | # | Claim | Where published | Produced by | Corpus | Status | Last verified |
