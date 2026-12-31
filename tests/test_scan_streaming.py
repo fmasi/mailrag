@@ -37,7 +37,7 @@ class _PaddingEmbedder:
             rows = order[start : start + batch_size]
             padded = lengths[rows].max()
             for i in rows:
-                dense[i] = (int(texts[i].split()[0]) / 1000, padded / 1000)
+                dense[i] = (int((texts[i].split() or ["0"])[0]) / 1000, padded / 1000)
         return dense, [{} for _ in texts]
 
 
@@ -77,13 +77,9 @@ class TestStreamedEmbedding(unittest.TestCase):
         self.bodies[3] = ""
         threads = {"a": [0, 999, 500], "b": [7]}
 
-        class Embedder(_PaddingEmbedder):
-            def encode(self, texts, **kwargs):
-                return super().encode([t or "0" for t in texts], **kwargs)
-
-        with mock.patch("src.pipeline.explore.BgeM3Embedder", return_value=Embedder()):
+        with mock.patch("src.pipeline.explore.BgeM3Embedder", return_value=_PaddingEmbedder()):
             got = explore._fresh_thread_vectors(emails, threads)
-        dense = np.asarray(Embedder().encode(self.bodies, max_length=512)[0], dtype=float)
+        dense = np.asarray(_PaddingEmbedder().encode(self.bodies, max_length=512)[0], dtype=float)
         for tid, idxs in threads.items():
             np.testing.assert_array_equal(got[tid], dense[idxs].mean(axis=0))
             self.assertEqual(got[tid].dtype, np.float64)
