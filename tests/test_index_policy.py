@@ -55,6 +55,13 @@ class TestPolicyFingerprint(unittest.TestCase):
             bumped = _fp()
         self.assertNotEqual(bumped, _fp())
 
+    def test_collections_built_before_the_timestamp_fix_do_not_match(self):
+        """Version 4 chunks carry a bogus "day-of-month trillion" token, so an append
+        must be refused rather than mixed with them."""
+        with mock.patch("src.indexing.policy.PREPROCESS_VERSION", 4):
+            before = _fp()
+        self.assertNotEqual(before, _fp())
+
     def test_the_mismatch_message_names_both_policies_and_the_fix(self):
         msg = describe_mismatch("personal", "aaaa", "bbbb")
         self.assertIn("personal", msg)

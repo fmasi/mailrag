@@ -79,8 +79,8 @@ embedded as written.
      and prepends the summary **only if the chunk has one** (body chunks do; attachment
      chunks don't, so they're unchanged).
    - `augment_numeric(text)` — appends canonical integer tokens (`$210,000,000 → 210000000`)
-     so exact-figure queries can hit. This runs at **both** index and query time so both
-     sides share the token vocabulary.
+     so exact-figure queries can hit. Dates and times are skipped. This runs at **both**
+     index and query time so both sides share the token vocabulary.
    - `bge-m3` produces a **dense** vector + a **learned-sparse** weight map.
 7. **Upsert** to Qdrant as a hybrid point: dense vector + sparse vector + a `payload` that
    keeps the **untouched surface `text`** (the summary/numeric tokens are in the *vector*,

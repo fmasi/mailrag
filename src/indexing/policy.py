@@ -33,7 +33,7 @@ from __future__ import annotations
 import hashlib
 from typing import Optional
 
-# Bump when body cleanup changes what text reaches the embedder:
+# Bump when body cleanup or numeric augmentation changes what text reaches the embedder:
 #   1 — initial: HTML→text, reply-chain stripping, calendar collapse
 #   2 — added base64/data-URI stripping, URL tracking-param stripping,
 #       signature-block stripping, whitespace normalization
@@ -46,7 +46,10 @@ from typing import Optional
 #       the whitespace trim moved before it (the "--  " case made cleaning
 #       non-idempotent); "ref" removed from the tracking-parameter list; subject
 #       and sender caps halved for token headroom.
-PREPROCESS_VERSION = 4
+#   5 — dates and times no longer produce numeric tokens (src/ingest/numeric.py).
+#       Until then every chunk of a dated email ended in its day of the month
+#       times a trillion ("2026-12-15T09:30" -> 15000000000000).
+PREPROCESS_VERSION = 5
 
 # Bump when the chunk layout changes shape for identical preprocessed text —
 # a different splitter, a change to how attachments are split, or a change to
